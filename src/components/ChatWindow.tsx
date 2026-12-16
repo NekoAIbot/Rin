@@ -218,6 +218,7 @@ export function ChatWindow() {
         userName: profile?.display_name || undefined,
         userId: user?.id,
         companionMode: settings.companion_mode || 'assistant',
+        webSearchEnabled: settings.web_search_enabled,
         onDelta: (chunk) => {
           assistantContent += chunk;
           setDisplayMessages(prev => {
