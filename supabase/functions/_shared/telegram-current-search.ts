@@ -1,4 +1,5 @@
-import { currentSearchQuery, currentSearchReply, NO_CURRENT_RESULTS } from "./current-search.ts";
+import { currentSearchQuery, tavilyEvidence } from "./current-search.ts";
+import { collectEvidence, groundedTelegramAnswer, type SearchEvidence } from "./search-evidence-reply.ts";
 
 export type TelegramLookup = { query: string; explicit: boolean };
 const LIMIT = 2;
@@ -38,7 +39,7 @@ async function freeQuota(key: string, count: number, signal: AbortSignal): Promi
   }
 }
 
-async function keylessFirecrawl(query: string, signal: AbortSignal): Promise<string | null> {
+async function keylessFirecrawl(query: string, signal: AbortSignal): Promise<SearchEvidence[]> {
   try {
     // Official anonymous tier: never attach the configured Firecrawl key as a fallback.
     const res = await fetch("https://api.firecrawl.dev/v2/search", {
@@ -46,26 +47,11 @@ async function keylessFirecrawl(query: string, signal: AbortSignal): Promise<str
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ query, sources: ["web"], limit: 2 }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return [];
     const result = await res.json();
-    if (result?.success !== true || !Array.isArray(result.data?.web)) return null;
-    const rows: string[] = [];
-    const seen = new Set<string>();
-    const clean = (x: unknown, max: number) => typeof x === "string" ? x.replace(/\s+/g," ").trim().slice(0,max) : "";
-    for (const item of result.data.web) {
-      if (typeof item?.url !== "string") continue;
-      let url: URL;
-      try { url = new URL(item.url); } catch { continue; }
-      const title = clean(item?.title, 110), excerpt = clean(item?.description, 240);
-      if (!/^https?:$/.test(url.protocol) || url.username || url.password ||
-          seen.has(url.href) || !title || !excerpt) continue;
-      seen.add(url.href);
-      rows.push(`• ${title}: ${excerpt}\n${url.href}`);
-      if (rows.length === 2) break;
-    }
-    return rows.length ? "Sources found via Firecrawl:\n\n" + rows.join("\n\n") : null;
+    return result?.success === true ? collectEvidence(result.data?.web, "description").slice(0, 2) : [];
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -81,11 +67,11 @@ export async function telegramLookupReply(
   const primary = token && await freeQuota(token, plan.items.length,
     AbortSignal.any([signal, AbortSignal.timeout(1200)]));
   const parts = await Promise.all(plan.items.map(async item => {
-    const primaryReply = primary ? await currentSearchReply(item.query, token,
-      AbortSignal.any([signal, AbortSignal.timeout(2100)])) : NO_CURRENT_RESULTS;
-    if (primaryReply !== NO_CURRENT_RESULTS) return item.query + "\n" + primaryReply;
-    const fallback = signal.aborted ? null : await keylessFirecrawl(item.query, signal);
-    return item.query + "\n" + (fallback ?? NO_CURRENT_RESULTS);
+    const rows = primary ? await tavilyEvidence(item.query, token,
+      AbortSignal.any([signal, AbortSignal.timeout(2100)])) : [];
+    if (rows.length) return groundedTelegramAnswer(item.query, rows, "Tavily");
+    const fallback = signal.aborted ? [] : await keylessFirecrawl(item.query, signal);
+    return groundedTelegramAnswer(item.query, fallback, "Firecrawl");
   }));
   if (plan.deferred) parts.push("I handled the search questions above. Send any remaining question separately.");
   return parts.join("\n\n");
