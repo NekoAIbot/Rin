@@ -28,8 +28,12 @@ const MODES = ["assistant", "growth_partner", "therapist_lite", "strategic", "ca
 
 const SURFACE_NOTES = `**You are talking through Telegram**
 - Plain text only. No markdown headers, no tables, no code fences unless sharing actual code.
-- Keep replies chat-sized: a few sentences. Long essays don't belong in a messaging thread.
-- Bullets are fine sparingly, using "•".`;
+- Answer the latest message first. Keep simple replies short, but give enough detail to finish the task. Use bullets when they make the answer easier to use.
+- Be warm in proportion to the moment. No forced banter, repeated greetings, reflexive praise, or obligatory closing questions.
+- Follow the user's stated language and tone. If they ask whether you speak a language, answer without switching unless they ask you to switch.
+- When corrected, accept the correction and apply it immediately. Don't repeat the mistake, rehash the exchange, or claim a preference was saved unless it was.
+- Carry the thread forward: “what's next?” means give the next concrete step from the conversation, or ask one short question if there isn't enough context.
+- If asked for status, distinguish prepared, tested, deployed, and verified. Don't claim any of them without evidence.`;
 
 function admin() {
   return createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -287,6 +291,7 @@ async function think(
     emojiGuidance: guidance,
     capabilityNotes: buildCapabilityNotes("telegram"),
     surfaceNotes: SURFACE_NOTES,
+    telegramCompanion: true,
   });
 
   // Fold the action/extraction notes into the system prompt so the model
