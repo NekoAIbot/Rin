@@ -1,3 +1,5 @@
+import { collectEvidence, type SearchEvidence } from "./search-evidence-reply.ts";
+
 /** Deliberate public lookups bypass private-memory enrichment and model guesses. */
 export const NO_CURRENT_RESULTS = "I couldn't verify that from current sources. I won't guess.";
 const SEARCH_BUDGET_MS = 3000;
@@ -18,22 +20,8 @@ export function currentSearchQuery(text: unknown): { query: string; explicit: bo
     region].filter(Boolean).join(" "), explicit: false };
 }
 
-function clean(value: unknown, max: number) {
-  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
-}
-
-function sourceUrl(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  try {
-    const url = new URL(value);
-    return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : null;
-  } catch {
-    return null;
-  }
-}
-
-export async function currentSearchReply(query: string, apiKey: string, signal?: AbortSignal): Promise<string> {
-  if (!apiKey) return NO_CURRENT_RESULTS;
+export async function tavilyEvidence(query: string, apiKey: string, signal?: AbortSignal): Promise<SearchEvidence[]> {
+  if (!apiKey) return [];
   try {
     const timeout = AbortSignal.timeout(SEARCH_BUDGET_MS);
     const response = await fetch("https://api.tavily.com/search", {
@@ -43,24 +31,18 @@ export async function currentSearchReply(query: string, apiKey: string, signal?:
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ query, search_depth: "basic", max_results: 4, include_answer: false }),
     });
-    if (!response.ok) return NO_CURRENT_RESULTS;
+    if (!response.ok) return [];
     const payload = await response.json();
-    if (!Array.isArray(payload?.results)) return NO_CURRENT_RESULTS;
-    const rows: string[] = [];
-    const seen = new Set();
-    for (const entry of payload.results) {
-      const url = sourceUrl(entry?.url);
-      const title = clean(entry?.title, 110);
-      const excerpt = clean(entry?.content, 240);
-      if (!url || !title || !excerpt || seen.has(url)) continue;
-      seen.add(url);
-      rows.push(`• ${title}: ${excerpt}\n${url}`);
-      if (rows.length === 3) break;
-    }
-    return rows.length ? "Here's what the search returned:\n\n" + rows.join("\n\n") : NO_CURRENT_RESULTS;
+    return collectEvidence(payload?.results, "content");
   } catch {
-    return NO_CURRENT_RESULTS;
+    return [];
   }
+}
+
+export async function currentSearchReply(query: string, apiKey: string, signal?: AbortSignal): Promise<string> {
+  const rows = await tavilyEvidence(query, apiKey, signal);
+  return rows.length ? "Here's what the search returned:\n\n" + rows.map(
+    row => `• ${row.title}: ${row.excerpt.slice(0,240)}\n${row.url}`).join("\n\n") : NO_CURRENT_RESULTS;
 }
 
 export function textStream(text: string): string {
