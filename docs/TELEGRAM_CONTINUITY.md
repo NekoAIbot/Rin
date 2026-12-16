@@ -17,3 +17,10 @@ Database regression: install `@electric-sql/pglite@0.6.3` in an isolated
 test environment and run `node tests/telegram-continuity.mjs` with PGlite
 available to Node's module resolution. The fixture does not contact Supabase.
 Staging must still verify app → Telegram → app and relinking before any rollout.
+
+The synthetic Telegram transport test runs after `npm ci`:
+`node tests/telegram-webhook-offline.mjs`. It executes the actual webhook
+against fake Telegram, database and AI adapters. It checks private reconnection,
+shared thread reads and writes, duplicate updates, and failure reporting without
+network traffic. Separately, the PGlite test executes the real handoff SQL.
+Neither test contacts the production services or replaces a staging test.

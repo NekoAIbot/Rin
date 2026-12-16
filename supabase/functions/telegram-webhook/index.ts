@@ -87,12 +87,13 @@ function GREETING(firstName: string): string {
 /* ---------------------------------------------------------------- linking */
 
 async function findLink(supabase: Any, chatId: number) {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("bot_channel_links")
     .select("*")
     .eq("platform", "telegram")
     .eq("external_id", String(chatId))
     .maybeSingle();
+  if (error) throw error;
   return data;
 }
 
@@ -244,13 +245,15 @@ async function loadHistory(supabase: Any, conversationId: string) {
 }
 
 async function saveMessage(supabase: Any, link: Any, conversationId: string, role: string, content: string) {
-  await supabase.from("messages").insert({
+  const { error } = await supabase.from("messages").insert({
     conversation_id: conversationId,
     user_id: link.user_id,
     role,
     content,
   });
-  await supabase.from("conversations").update({ updated_at: new Date().toISOString() }).eq("id", conversationId);
+  if (error) throw error;
+  await supabase.from("conversations").update({ updated_at: new Date().toISOString() })
+    .eq("id", conversationId).eq("user_id", link.user_id);
 }
 
 /* -------------------------------------------------------------------- ai */
@@ -682,7 +685,8 @@ Deno.serve(async (req) => {
 
   // Telegram retries deliveries — answer each update exactly once.
   const { error: dupeError } = await supabase.from("telegram_updates").insert({ update_id: update.update_id });
-  if (dupeError) return new Response(JSON.stringify({ ok: true, duplicate: true }));
+  if (dupeError?.code === "23505") return Response.json({ ok: true, duplicate: true });
+  if (dupeError) return Response.json({ ok: false, retry: true }, { status: 503 });
 
   const message = update.message ?? update.edited_message;
   const chatId: number | undefined = message?.chat?.id;
