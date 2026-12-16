@@ -5,6 +5,9 @@ let handler;
 let response = "success";
 let tavilyKey = "synthetic-key";
 let calls = [];
+let preferenceReads = 0;
+let savedSearch = true;
+globalThis.fixtureSearchPreference = () => { preferenceReads++; return savedSearch; };
 globalThis.Deno = { env: { get: name => ({
   SUPABASE_URL: "https://supabase.invalid", SUPABASE_ANON_KEY: "fixture",
   SUPABASE_SERVICE_ROLE_KEY: "fixture", TAVILY_API_KEY: tavilyKey,
@@ -34,7 +37,16 @@ const bundle = await build({
         return { contents: `export const createClient = () => ({
           auth: { getClaims: async token => token === 'fixture'
             ? { data: { claims: { sub: 'synthetic-user' } } } : { error: 'invalid token' } },
-          from: () => { throw new Error("Search should not read private memory"); },
+          from: table => {
+            if (table !== 'user_settings') throw new Error('Lookup should not read private memory');
+            const query = {
+              select: key => { if (key !== 'web_search_enabled') throw new Error('Excess preference read'); return query; },
+              eq: (key,value) => { if (key !== 'user_id' || value !== 'synthetic-user') throw new Error('Not signed-in user'); return query; },
+              abortSignal: () => query,
+              maybeSingle: async () => ({ data: { web_search_enabled: globalThis.fixtureSearchPreference() } }),
+            };
+            return query;
+          },
         })` };
       }
       throw new Error("Unexpected remote import");
@@ -44,7 +56,7 @@ const bundle = await build({
 await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].text).toString("base64"));
 const call = (content, token = "fixture", webSearchEnabled = true) => handler(new Request("https://test.invalid/chat", {
   method: "POST", headers: { Authorization: "Bearer " + token },
-  body: JSON.stringify({ webSearchEnabled, messages: [
+  body: JSON.stringify({ webSearchEnabled: webSearchEnabled === "legacy" ? undefined : webSearchEnabled, messages: [
     { role: "user", content: "Private earlier context" }, { role: "user", content },
   ] }),
 }));
@@ -73,4 +85,13 @@ assert.equal(calls.length, 3);
 tavilyKey = "";
 assert.match(await (await call(question)).text(), /couldn't verify/);
 assert.equal(calls.length, 3, "Absent search key must not fall through to a model guess");
+assert.equal(preferenceReads, 0);
+response = "success";
+tavilyKey = "synthetic-key";
+assert.match(await (await call(question, "fixture", "legacy")).text(), /official\.example/);
+assert.equal(preferenceReads, 1);
+savedSearch = false;
+assert.match(await (await call(question, "fixture", "legacy")).text(), /Turn on Web Search/);
+assert.equal(preferenceReads, 2);
+assert.equal(calls.length, 4);
 console.log("Web chat lookup passed: routing, minimal query, sources, no memory/model fallback, auth, empty results and provider failure.");
