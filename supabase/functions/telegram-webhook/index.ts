@@ -289,7 +289,7 @@ async function think(
     cognitiveContext: context,
     companionMode: mode,
     emojiGuidance: guidance,
-    capabilityNotes: buildCapabilityNotes("telegram"),
+    capabilityNotes: buildCapabilityNotes("telegram", true),
     surfaceNotes: SURFACE_NOTES,
     telegramCompanion: true,
   });
