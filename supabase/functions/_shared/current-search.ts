@@ -39,6 +39,7 @@ export async function currentSearchReply(query: string, apiKey: string, signal?:
     const response = await fetch("https://api.tavily.com/search", {
       method: "POST",
       signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+      redirect: "error",
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ query, search_depth: "basic", max_results: 4, include_answer: false }),
     });
