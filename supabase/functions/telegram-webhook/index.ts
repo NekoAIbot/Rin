@@ -19,6 +19,7 @@ import { embedOne } from "../_shared/embed.ts";
 import { detectAction, runAction } from "../_shared/nl-actions.ts";
 import { extractAndStore } from "../_shared/passive-memory.ts";
 import { generateWithFallback, geminiText, MODELS, transcribe, describeImage } from "../_shared/ai.ts";
+import { telegramLookupIntents, telegramLookupReply } from "../_shared/telegram-current-search.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -737,7 +738,7 @@ Deno.serve(async (req) => {
 
     /* ---- respect the master switch ---- */
     const { data: settings } = await supabase
-      .from("user_settings").select("telegram_enabled").eq("user_id", link.user_id).maybeSingle();
+      .from("user_settings").select("telegram_enabled,web_search_enabled").eq("user_id", link.user_id).maybeSingle();
     if (settings?.telegram_enabled === false) {
       await sendMessage(chatId, "Telegram is switched off for your account. Turn it back on in Aurora under Settings → Connected Accounts and I'll be right here.");
       return new Response(JSON.stringify({ ok: true }));
@@ -806,6 +807,17 @@ Deno.serve(async (req) => {
     if (!userText) {
       await sendMessage(chatId, "I can read text, listen to voice notes and look at photos here.");
       return new Response(JSON.stringify({ ok: true }));
+    }
+
+    const searchAnswer = await telegramLookupReply(
+      telegramLookupIntents(userText), settings?.web_search_enabled === true,
+      Deno.env.get("TAVILY_API_KEY") ?? "", req.signal,
+    );
+    if (searchAnswer !== null) {
+      await saveMessage(supabase, link, conversationId, "user", userText);
+      await saveMessage(supabase, link, conversationId, "assistant", searchAnswer);
+      await sendMessage(chatId, searchAnswer);
+      return Response.json({ ok: true });
     }
 
     /* ---- natural-language actions + passive memory, in parallel ---- */
