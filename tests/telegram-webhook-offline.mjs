@@ -12,11 +12,13 @@ const tables = {
   conversations: [{ id: "web-thread", user_id: "owner" }],
   profiles: [{ user_id: "owner", display_name: "Fixture User" }],
   user_settings: [{ user_id: "owner", telegram_enabled: true }],
-  telegram_updates: [], error_log: [],
+  telegram_updates: [], error_log: [], user_memory: [], conversation_summaries: [],
+  emotional_patterns: [], identity_evolution: [], behavioral_insights: [],
 };
 let fail = null;
 const outbound = [];
 const contexts = [];
+const prompts = [];
 let handler;
 
 function from(name) {
@@ -76,21 +78,13 @@ const stubs = {
     export const downloadFile = async () => { throw Error("unexpected download"); };
     export const sendVoiceReply = async () => { throw Error("unexpected audio"); };
   `,
-  brain: `
-    export const buildCognitiveState = async () => ({});
-    export const buildContextBlock = () => "";
-    export const buildSystemPrompt = () => "synthetic";
-    export const buildCapabilityNotes = () => "";
-    export const emojiGuidanceFor = () => ({});
-    export const retrieveRelevantMemories = async () => "";
-    export const temperatureFor = () => 0;
-  `,
-  embed: 'export const embedOne = async () => [];',
+  embed: 'export const embedOne = async () => null;',
   actions: 'export const detectAction = async () => ({action:"none"}); export const runAction = async () => {};',
   memory: 'export const extractAndStore = async () => ({stored:[], uncertain:[]});',
   ai: `
     export const generateWithFallback = async (ctx) => {
       globalThis.fixture.contexts.push(ctx.contents);
+      globalThis.fixture.prompts.push(ctx.systemInstruction.parts[0].text);
       return {text:"Synthetic assistant reply.", provider:"fake"};
     };
     export const geminiText = async () => "";
@@ -99,10 +93,10 @@ const stubs = {
     export const describeImage = async () => { throw Error("unexpected image"); };
   `,
 };
-const mocks = new Map([["telegram.ts","telegram"],["brain.ts","brain"],["embed.ts","embed"],
+const mocks = new Map([["telegram.ts","telegram"],
   ["nl-actions.ts","actions"],["passive-memory.ts","memory"],["ai.ts","ai"]]);
 
-globalThis.fixture = {from,outbound,contexts};
+globalThis.fixture = {from,outbound,contexts,prompts};
 globalThis.Deno = { env: { get: () => "offline-only" }, serve: fn => { handler = fn; } };
 let quota = { current_plan: "Researcher", paygo_limit: 0, plan_usage: 2, plan_limit: 1000 };
 let searches = [];
@@ -140,9 +134,10 @@ const bundle = await build({
   bundle:true, write:false, format:"esm",
   plugins:[{name:"offline-transport-fixtures", setup(b) {
     b.onResolve({filter:/^https:\/\/esm\.sh\/.*supabase-js/}, () => ({path:"supabase", namespace:"fixture"}));
+    b.onResolve({filter:/\bembed\.ts$/}, () => ({path:"embed", namespace:"fixture"}));
     b.onResolve({filter:/_shared\//}, a => {
       const key = mocks.get(a.path.split("/").at(-1));
-      if (["telegram-current-search.ts", "current-search.ts", "search-evidence-reply.ts"].includes(a.path.split("/").at(-1))) return;
+      if (["telegram-current-search.ts", "current-search.ts", "search-evidence-reply.ts", "brain.ts"].includes(a.path.split("/").at(-1))) return;
       assert.ok(key, "unexpected shared dependency: " + a.path);
       return {path:key, namespace:"fixture"};
     });
@@ -221,3 +216,25 @@ assert.match(outbound.at(-1).text,/Sources via Firecrawl/);
 assert.match(outbound.at(-1).text,/source\.example/);
 assert.equal(contexts.length,priorModelCalls);
 console.log("PASS: exact mixed Telegram prompt; keyless fallback on quota and upstream errors; 403 fails honestly; duplicate safe");
+
+
+const searchesBeforeChat = [quotaReads, searches.length, fallbackCalls.length];
+await update(13, "Can you speak Pidgin?");
+await update(14, "Don't switch. Keep it in English.");
+await update(15, "Can you look things up on the web?");
+await update(16, "Okay, what’s next?");
+
+assert.equal(prompts.length, priorModelCalls + 4);
+assert.deepEqual(contexts.at(-1).filter(m => m.role === "user").slice(-4).map(m => m.parts[0].text), [
+  "Can you speak Pidgin?", "Don't switch. Keep it in English.", "Can you look things up on the web?", "Okay, what’s next?",
+]);
+assert.match(prompts.at(-4), /answer without switching unless they ask you to switch/);
+assert.match(prompts.at(-3), /When corrected, accept the correction and apply it immediately/);
+assert.match(prompts.at(-2), /Telegram can try a live lookup/);
+assert.doesNotMatch(prompts.at(-2), /NO live internet access/);
+assert.match(prompts.at(-1), /give the next concrete step from the conversation/);
+assert.match(prompts.at(-1), /Never claim an action you didn't take/);
+assert.doesNotMatch(prompts.at(-1), /because you were there|You've been here a while/);
+assert.deepEqual([quotaReads, searches.length, fallbackCalls.length], searchesBeforeChat);
+assert.equal(outbound.at(-1).text, "Synthetic assistant reply.");
+console.log("PASS: real Telegram prompt reaches mocked model with language correction, continuity, and honest search capability");
