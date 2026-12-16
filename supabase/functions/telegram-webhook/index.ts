@@ -10,15 +10,15 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   botToken, webhookSecret, safeEqual,
   sendMessage, sendChatAction, downloadFile, sendVoiceReply,
-} from "./_shared/telegram.ts";
+} from "../_shared/telegram.ts";
 import {
   buildCognitiveState, buildContextBlock, buildSystemPrompt, buildCapabilityNotes,
   emojiGuidanceFor, retrieveRelevantMemories, temperatureFor,
-} from "./_shared/brain.ts";
-import { embedOne } from "./_shared/embed.ts";
-import { detectAction, runAction } from "./_shared/nl-actions.ts";
-import { extractAndStore } from "./_shared/passive-memory.ts";
-import { generateWithFallback, geminiText, MODELS, transcribe, describeImage } from "./_shared/ai.ts";
+} from "../_shared/brain.ts";
+import { embedOne } from "../_shared/embed.ts";
+import { detectAction, runAction } from "../_shared/nl-actions.ts";
+import { extractAndStore } from "../_shared/passive-memory.ts";
+import { generateWithFallback, geminiText, MODELS, transcribe, describeImage } from "../_shared/ai.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -156,6 +156,16 @@ async function consumeCode(supabase: Any, code: string, chatId: number, displayN
     return { error: "That code expired. Grab a new one in Aurora under Settings → Connected Accounts." };
   }
 
+  if (currentLink && currentLink.user_id !== row.user_id && !currentLink.metadata?.telegram_native) {
+    return { error: "Disconnect the previously linked account before switching." };
+  }
+
+  const { data: claimed, error: claimError } = await supabase.from("bot_link_codes")
+    .update({ consumed_at: new Date().toISOString() })
+    .eq("id", row.id).is("consumed_at", null).gt("expires_at", new Date().toISOString())
+    .select("id").maybeSingle();
+  if (claimError || !claimed) return { error: "That code is no longer available. Generate a new one." };
+
   let merged = 0;
   // If this chat has been talking to a Telegram-only account, carry everything
   // it built up over into the web account rather than stranding it.
@@ -163,7 +173,7 @@ async function consumeCode(supabase: Any, code: string, chatId: number, displayN
     const { error: mergeError } = await supabase.rpc("merge_user_data", { _from: currentLink.user_id, _to: row.user_id });
     if (mergeError) {
       console.error("merge_user_data failed:", mergeError);
-      return { error: `I couldn't move your Telegram history over, so I haven't connected anything yet. The store said: ${mergeError.message}` };
+      return { error: "I couldn't move your Telegram history. Generate a new code before trying again." };
     }
     merged = 1;
   }
@@ -173,7 +183,8 @@ async function consumeCode(supabase: Any, code: string, chatId: number, displayN
     platform: "telegram",
     external_id: String(chatId),
     display_name: displayName,
-    conversation_id: null,
+    conversation_id: currentLink?.user_id === row.user_id ? currentLink.conversation_id : null,
+    continuity_confirmed_at: new Date().toISOString(),
     metadata: { ...(currentLink?.metadata || {}), voice_replies: currentLink?.metadata?.voice_replies ?? true, telegram_native: false },
     last_message_at: new Date().toISOString(),
   }, { onConflict: "platform,external_id" });
@@ -182,14 +193,18 @@ async function consumeCode(supabase: Any, code: string, chatId: number, displayN
     return { error: "Something went wrong connecting this chat. Try again in a moment." };
   }
 
-  await supabase.from("bot_link_codes").update({ consumed_at: new Date().toISOString() }).eq("id", row.id);
   return { userId: row.user_id, merged };
 }
 
 /* ------------------------------------------------------------ persistence */
 
 async function ensureConversation(supabase: Any, link: Any): Promise<string | null> {
-  if (link.conversation_id) return link.conversation_id;
+  if (link.conversation_id) {
+    const { data, error } = await supabase.from("conversations")
+      .select("id").eq("id", link.conversation_id).eq("user_id", link.user_id).maybeSingle();
+    if (error || !data) return null;
+    return data.id;
+  }
   const { data, error } = await supabase
     .from("conversations")
     .insert({ user_id: link.user_id, title: "Telegram" })
@@ -203,9 +218,19 @@ async function ensureConversation(supabase: Any, link: Any): Promise<string | nu
     }); } catch { /* logging must not fail the handler */ }
     return null;
   }
-  await supabase.from("bot_channel_links").update({ conversation_id: data.id }).eq("id", link.id);
-  link.conversation_id = data.id;
-  return data.id;
+  const { data: updated, error: updateError } = await supabase.from("bot_channel_links")
+    .update({ conversation_id: data.id })
+    .eq("id", link.id).eq("user_id", link.user_id).is("conversation_id", null)
+    .select("conversation_id").maybeSingle();
+  if (updateError) return null;
+  if (updated) return updated.conversation_id;
+  // A concurrent web handoff or Telegram message won the race.
+  const { data: latest, error: readError } = await supabase.from("bot_channel_links")
+    .select("conversation_id").eq("id", link.id).eq("user_id", link.user_id).maybeSingle();
+  if (readError || !latest?.conversation_id) return null;
+  const { data: owned, error: ownerError } = await supabase.from("conversations")
+    .select("id").eq("id", latest.conversation_id).eq("user_id", link.user_id).maybeSingle();
+  return ownerError ? null : owned?.id ?? null;
 }
 
 async function loadHistory(supabase: Any, conversationId: string) {
@@ -498,7 +523,7 @@ async function handleCommand(supabase: Any, link: Any, chatId: number, text: str
         .select("key");
       if (error) {
         console.error("/forget delete failed:", error);
-        await sendMessage(chatId, `I couldn't delete that, so nothing has been removed. The store said: ${error.message}`);
+      return { error: "I couldn't move your Telegram history. Generate a new code before trying again." };
         return true;
       }
       const count = deleted?.length ?? 0;
@@ -519,7 +544,7 @@ async function handleCommand(supabase: Any, link: Any, chatId: number, text: str
         .limit(15);
       if (error) {
         console.error("/memory read failed:", error);
-        await sendMessage(chatId, `I couldn't read your memory just now, so I can't tell you what's in it. The store said: ${error.message}`);
+      return { error: "I couldn't move your Telegram history. Generate a new code before trying again." };
         return true;
       }
       if (!data?.length) {
@@ -564,7 +589,7 @@ async function handleCommand(supabase: Any, link: Any, chatId: number, text: str
           .update({ telegram_checkin_max_per_day: cap, telegram_checkins_enabled: cap > 0 })
           .eq("user_id", link.user_id);
         if (error) {
-          await sendMessage(chatId, `I couldn't change that setting, so nothing has changed. The store said: ${error.message}`);
+      return { error: "I couldn't move your Telegram history. Generate a new code before trying again." };
           return true;
         }
         await sendMessage(chatId, cap === 0 ? "Cap set to zero — that means check-ins are off." : `Done — at most ${cap} check-in${cap === 1 ? "" : "s"} a day.`);
@@ -580,7 +605,7 @@ async function handleCommand(supabase: Any, link: Any, chatId: number, text: str
         .update({ telegram_checkins_enabled: on, telegram_proactive: on })
         .eq("user_id", link.user_id);
       if (error) {
-        await sendMessage(chatId, `I couldn't change that setting, so nothing has changed. The store said: ${error.message}`);
+      return { error: "I couldn't move your Telegram history. Generate a new code before trying again." };
         return true;
       }
       await sendMessage(chatId, on
@@ -661,7 +686,11 @@ Deno.serve(async (req) => {
 
   const message = update.message ?? update.edited_message;
   const chatId: number | undefined = message?.chat?.id;
-  if (!chatId) return new Response(JSON.stringify({ ok: true }));
+  // Linked conversations contain private account history. Neither a group
+  // nor channels can act as the owner, even if update delivery is authentic.
+  if (!chatId || message?.chat?.type !== "private" || message?.from?.id !== chatId) {
+    return new Response(JSON.stringify({ ok: true }));
+  }
 
   try {
     const displayName = [message.from?.first_name, message.from?.last_name].filter(Boolean).join(" ")
@@ -681,17 +710,16 @@ Deno.serve(async (req) => {
 
     let link = await findLink(supabase, chatId);
 
+    if (startPayload) {
+      const result = await consumeCode(supabase, startPayload, chatId, displayName, link);
+      await sendMessage(chatId, "error" in result
+        ? result.error
+        : "This private chat is linked. You can continue a conversation here from the Rin app.");
+      return new Response(JSON.stringify({ ok: true }));
+    }
+
     /* ---- first contact: provision an account and say hello ---- */
     if (!link) {
-      // A start payload may be a link code from the web app.
-      if (startPayload) {
-        const result = await consumeCode(supabase, startPayload, chatId, displayName);
-        if (!("error" in result)) {
-          link = await findLink(supabase, chatId);
-          await sendMessage(chatId, `We're connected — everything you've told me in Aurora, I have here too.\n\nSo. What's going on?`);
-          return new Response(JSON.stringify({ ok: true }));
-        }
-      }
       link = await provisionAccount(supabase, chatId, displayName, message.from?.username);
       if (!link) {
         await sendMessage(chatId, "I couldn't get set up just now. Try messaging me again in a moment.");

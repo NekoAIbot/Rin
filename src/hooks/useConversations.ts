@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from './useAuth';
 import { toast } from 'sonner';
@@ -24,6 +24,7 @@ export function useConversations() {
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const loadVersion = useRef(0);
 
   // Fetch all conversations for the user
   const fetchConversations = useCallback(async () => {
@@ -46,20 +47,23 @@ export function useConversations() {
   const fetchMessages = useCallback(async (conversationId: string) => {
     if (!user) return;
     
+    const request = ++loadVersion.current;
     setIsLoading(true);
     try {
       const { data, error } = await supabase
         .from('messages')
         .select('*')
         .eq('conversation_id', conversationId)
-        .order('created_at', { ascending: true });
+        .eq('user_id', user.id)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true });
 
       if (error) throw error;
-      setMessages(data || []);
+      if (request === loadVersion.current) setMessages(data || []);
     } catch (error) {
       console.error('Error fetching messages:', error);
     } finally {
-      setIsLoading(false);
+      if (request === loadVersion.current) setIsLoading(false);
     }
   }, [user]);
 
@@ -80,6 +84,8 @@ export function useConversations() {
       if (error) throw error;
       
       setConversations(prev => [data, ...prev]);
+      loadVersion.current++;
+      setIsLoading(false);
       setCurrentConversation(data);
       setMessages([]);
       return data;
@@ -92,6 +98,7 @@ export function useConversations() {
 
   // Select a conversation
   const selectConversation = useCallback(async (conversation: Conversation) => {
+    setMessages([]);
     setCurrentConversation(conversation);
     await fetchMessages(conversation.id);
   }, [fetchMessages]);
@@ -100,16 +107,17 @@ export function useConversations() {
   const addMessage = useCallback(async (
     role: 'user' | 'assistant',
     content: string,
-    emotion?: string
+    emotion?: string,
+    conversationId = currentConversation?.id
   ) => {
-    if (!user || !currentConversation) return null;
+    if (!user || !conversationId) return null;
     
     try {
       const { data, error } = await supabase
         .from('messages')
         .insert({
           user_id: user.id,
-          conversation_id: currentConversation.id,
+          conversation_id: conversationId,
           role,
           content,
           emotion
@@ -125,19 +133,19 @@ export function useConversations() {
       await supabase
         .from('conversations')
         .update({ updated_at: new Date().toISOString() })
-        .eq('id', currentConversation.id);
+        .eq('id', conversationId).eq('user_id', user.id);
       
       // Update title if first user message
-      if (role === 'user' && messages.length === 0) {
+      if (role === 'user' && currentConversation?.id === conversationId && messages.length === 0) {
         const title = content.slice(0, 50) + (content.length > 50 ? '...' : '');
         await supabase
           .from('conversations')
           .update({ title })
-          .eq('id', currentConversation.id);
+          .eq('id', conversationId).eq('user_id', user.id);
         
         setCurrentConversation(prev => prev ? { ...prev, title } : null);
         setConversations(prev => 
-          prev.map(c => c.id === currentConversation.id ? { ...c, title } : c)
+          prev.map(c => c.id === conversationId ? { ...c, title } : c)
         );
       }
       

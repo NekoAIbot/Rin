@@ -884,6 +884,10 @@ export type Database = {
     }
     Functions: {
       admin_metrics: { Args: never; Returns: Json }
+      rin_telegram_conversation: {
+        Args: { p_conversation_id?: string }
+        Returns: string | null
+      }
       get_user_tier: { Args: { _user_id: string }; Returns: string }
       has_role: {
         Args: {

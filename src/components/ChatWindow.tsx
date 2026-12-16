@@ -13,12 +13,14 @@ import { useUserSettings } from "@/hooks/useUserSettings";
 import { useMemorySystem } from "@/hooks/useMemorySystem";
 import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
+import { supabase } from "@/integrations/supabase/client";
 import { ChatMessageProps } from "./ChatMessage";
 
 export function ChatWindow() {
   const initialGreetingRef = useRef(false);
   const [displayMessages, setDisplayMessages] = useState<ChatMessageProps[]>([]);
   const [inputText, setInputText] = useState("");
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   // Chat history sidebar is LOCKED collapsed by default — user opens it manually.
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(true);
@@ -31,6 +33,7 @@ export function ChatWindow() {
     conversations,
     currentConversation,
     messages: dbMessages,
+    isLoading: isLoadingHistory,
     createConversation,
     selectConversation,
     addMessage,
@@ -147,7 +150,7 @@ export function ChatWindow() {
 
   const handleSendMessage = async (overrideText?: string) => {
     const messageText = overrideText || inputText;
-    if (!messageText.trim()) return;
+    if (!messageText.trim() || handoffBusy || isLoadingHistory || isLoading || isStreaming) return;
 
     // Create conversation if none exists
     let conversationId = currentConversation?.id;
@@ -188,7 +191,14 @@ export function ChatWindow() {
     setInputText("");
     setIsLoading(true);
 
-    await addMessage('user', messageText);
+    const saved = await addMessage('user', messageText, undefined, conversationId);
+    if (!saved) {
+      setIsLoading(false);
+      setInputText(messageText);
+      setDisplayMessages(prev => prev.filter(m => m !== userMessage));
+      toast.error("Message not saved. Please try again.");
+      return;
+    }
 
     // Build messages for API
     const apiMessages = displayMessages
@@ -230,7 +240,8 @@ export function ChatWindow() {
         onDone: async () => {
           setIsLoading(false);
           if (assistantContent) {
-            await addMessage('assistant', assistantContent, 'neutral');
+            const savedReply = await addMessage('assistant', assistantContent, 'neutral', conversationId);
+            if (!savedReply) toast.error('Rin replied, but the reply could not be saved to history.');
             if (settings.voice_enabled) {
               speakText(assistantContent);
             }
@@ -257,6 +268,34 @@ export function ChatWindow() {
     }
   };
 
+  const telegramHandoff = async (conversationId?: string) => {
+    if (!user || handoffBusy || isLoading || isStreaming || isLoadingHistory) return;
+    setHandoffBusy(true);
+    try {
+      const { data, error } = await supabase.rpc("rin_telegram_conversation",
+        conversationId ? { p_conversation_id: conversationId } : {});
+      if (error) throw error;
+      if (!data) {
+        toast.info("Your confirmed Telegram chat has no active conversation yet.");
+        return;
+      }
+      if (conversationId) {
+        toast.success("Your next message in the confirmed Telegram chat will continue here. Nothing was sent.");
+        return;
+      }
+      const { data: owned, error: readError } = await supabase.from("conversations")
+        .select("id,title,created_at,updated_at").eq("id", data).eq("user_id", user.id).single();
+      if (readError || !owned) throw readError ?? new Error("Conversation unavailable");
+      await selectConversation(owned);
+    } catch {
+      toast.error("Couldn't switch conversations. Confirm one private Telegram chat in Connected Accounts.");
+    } finally {
+      setHandoffBusy(false);
+    }
+  };
+
+  const handoffDisabled = handoffBusy || isLoading || isStreaming || isLoadingHistory;
+
   return (
     <div className="flex h-full">
       <ConversationHistory
@@ -270,6 +309,12 @@ export function ChatWindow() {
       />
 
       <div className="flex flex-col flex-1 min-w-0">
+        <div className="flex flex-wrap gap-2 border-b px-4 py-2 text-sm" aria-label="Telegram conversation handoff">
+          <button className="underline disabled:opacity-50" type="button" disabled={handoffDisabled}
+            onClick={() => void telegramHandoff()}>Continue from Telegram</button>
+          {currentConversation && <button className="underline disabled:opacity-50" type="button" disabled={handoffDisabled}
+            onClick={() => void telegramHandoff(currentConversation.id)}>Continue this chat in Telegram</button>}
+        </div>
         <ProactiveInsightsBanner />
         <Messages
           messages={displayMessages}
