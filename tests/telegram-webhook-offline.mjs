@@ -104,7 +104,22 @@ const mocks = new Map([["telegram.ts","telegram"],["brain.ts","brain"],["embed.t
 
 globalThis.fixture = {from,outbound,contexts};
 globalThis.Deno = { env: { get: () => "offline-only" }, serve: fn => { handler = fn; } };
-globalThis.fetch = async () => { throw Error("offline test forbids network"); };
+let quota = { current_plan: "Researcher", paygo_limit: 0, plan_usage: 2, plan_limit: 1000 };
+let searches = [];
+let quotaReads = 0;
+globalThis.fetch = async (url, opts) => {
+  if (url === "https://api.tavily.com/usage") {
+    quotaReads++;
+    return Response.json({ account: quota });
+  }
+  if (url === "https://api.tavily.com/search") {
+    const { query } = JSON.parse(opts.body);
+    searches.push(query);
+    return Response.json({results:[{title:"Synthetic source",content:"Synthetic current excerpt",url:
+      query.includes("iPhone") ? "https://apple.example/latest" : "https://hardware.example/prices"}]});
+  }
+  throw Error("offline test forbids all other network");
+};
 const bundle = await build({
   entryPoints: ["supabase/functions/telegram-webhook/index.ts"],
   bundle:true, write:false, format:"esm",
@@ -112,6 +127,7 @@ const bundle = await build({
     b.onResolve({filter:/^https:\/\/esm\.sh\/.*supabase-js/}, () => ({path:"supabase", namespace:"fixture"}));
     b.onResolve({filter:/_shared\//}, a => {
       const key = mocks.get(a.path.split("/").at(-1));
+      if (["telegram-current-search.ts", "current-search.ts"].includes(a.path.split("/").at(-1))) return;
       assert.ok(key, "unexpected shared dependency: " + a.path);
       return {path:key, namespace:"fixture"};
     });
@@ -156,3 +172,28 @@ try {
 assert.equal(messages.length,3);
 assert.doesNotMatch(outbound.at(-1).text,/Synthetic assistant reply/);
 console.log("PASS: authenticated private re-link, on-thread context reads/writes, duplicate update & database failure handling");
+
+fail = null;
+const priorModelCalls = contexts.length;
+const mixed = "How much is the latest iPhone?\nAlso \nLook up nvlink price range.";
+await update(8,mixed);
+assert.deepEqual(searches, ["latest iPhone official model and current price", "nvlink price range."]);
+assert.equal(quotaReads,1);
+assert.match(outbound.at(-1).text,/apple\.example\/latest/);
+assert.match(outbound.at(-1).text,/hardware\.example\/prices/);
+assert.equal(contexts.length,priorModelCalls,"lookup must not access the ordinary LLM");
+assert.deepEqual(messages.slice(-2).map(m=>m.conversation_id), ["web-thread","web-thread"]);
+await update(8,mixed);
+assert.equal(searches.length,2,"duplicate must not burn a second credit");
+quota.paygo_limit=20;
+await update(9,mixed);
+assert.equal(searches.length,2);
+assert.match(outbound.at(-1).text,/available free search quota/);
+quota.paygo_limit=0;
+quota.plan_usage=999;
+await update(10,mixed);
+assert.equal(searches.length,2,"one known available credit must not start two lookups");
+await update(11,"How much is the latest iPhone?");
+assert.match(outbound.at(-1).text,/Turn on Web Search/);
+assert.equal(quotaReads,3,"implicit search without opt-in must not query the provider");
+console.log("PASS: exact two-question Telegram message, both sources, no stale model fallback, no paid overage, duplicate safe");
