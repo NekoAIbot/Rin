@@ -1,9 +1,11 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { requireUser, isAuthResponse } from "./_shared/auth.ts";
-import { embedOne } from "./_shared/embed.ts";
-import { INTEGRITY_RULES, buildCapabilityNotes } from "./_shared/brain.ts";
-import { MODELS, geminiStream, geminiStreamAsOpenAI } from "./_shared/ai.ts";
+import { requireUser, isAuthResponse } from "../_shared/auth.ts";
+import { embedOne } from "../_shared/embed.ts";
+import { INTEGRITY_RULES, buildCapabilityNotes } from "../_shared/brain.ts";
+import { MODELS, geminiStream, geminiStreamAsOpenAI } from "../_shared/ai.ts";
+
+import { currentSearchQuery, currentSearchReply, textStream } from "../_shared/current-search.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -281,8 +283,18 @@ serve(async (req) => {
   try {
     const auth = await requireUser(req);
     if (isAuthResponse(auth)) return auth;
-    const { messages, persona = "assistant", userName, companionMode = "assistant" } = await req.json();
+    const { messages, persona = "assistant", userName, companionMode = "assistant", webSearchEnabled } = await req.json();
     const userId = auth.userId;
+    const latestTurn = Array.isArray(messages) ? messages.at(-1) : null;
+    const searchQuery = latestTurn?.role === "user" ? currentSearchQuery(latestTurn.content) : null;
+    if (searchQuery) {
+      const text = searchQuery.explicit || webSearchEnabled === true
+        ? await currentSearchReply(searchQuery.query, Deno.env.get("TAVILY_API_KEY") ?? "", req.signal)
+        : "That needs a current source. Turn on Web Search in Settings, or ask me to search for it.";
+      return new Response(textStream(text), {
+        headers: { ...corsHeaders, "Content-Type": "text/event-stream" },
+      });
+    }
 
     // --- Emoji intelligence: measure the user's emoji density from their own turns.
     // Regex matches most emoji code points (BMP symbols + supplementary planes).
