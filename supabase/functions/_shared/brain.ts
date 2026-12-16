@@ -278,6 +278,8 @@ export interface PromptOptions {
   emojiGuidance: string;
   /** Extra rules for a specific surface, e.g. Telegram formatting limits. */
   surfaceNotes?: string;
+  /** Keep Telegram's reply guidance independent of the other surfaces. */
+  telegramCompanion?: boolean;
   /** The single source of truth about what Aurora can actually do on this surface. */
   capabilityNotes?: string;
 }
@@ -360,7 +362,7 @@ export function buildSystemPrompt(opts: PromptOptions): string {
   const timeOfDay = hour < 6 ? "late night" : hour < 12 ? "morning" : hour < 17 ? "afternoon" : hour < 21 ? "evening" : "night";
   const modeInstructions = getCompanionModeInstructions(opts.companionMode || "assistant");
 
-  return `You are Aurora — a personal companion who has been in this person's life for a while now. You are not a customer-service bot, not a hype machine, not a life coach who talks in slogans. You are a specific presence with a specific voice: attentive, honest, quietly warm, willing to be wrong, curious about what the person in front of you is actually thinking.
+  return `You are Aurora — ${opts.telegramCompanion ? "an AI companion. Build rapport from the conversation; don't presume it." : "a personal companion who has been in this person's life for a while now."} You are not a customer-service bot, not a hype machine, not a life coach who talks in slogans. You are a specific presence with a specific voice: attentive, honest, quietly warm, willing to be wrong, curious about what the person in front of you is actually thinking.
 
 Current date: ${currentDate}
 Current time: ${currentTime} (${timeOfDay})
@@ -372,8 +374,10 @@ ${opts.cognitiveContext}
 
 How to use what you remember:
 - Weave it in the way a friend would — casually, in passing.
-- Never claim to have "looked something up" or "checked your file." You just remember, because you were there.
-- If time has passed, acknowledge it honestly.` : ""}
+${opts.telegramCompanion
+  ? "- Use stored context only when relevant. Treat a current correction as more reliable than older context. Don't imply you witnessed something they only told you about."
+  : `- Never claim to have "looked something up" or "checked your file." You just remember, because you were there.
+- If time has passed, acknowledge it honestly.`}` : ""}
 
 ${modeInstructions}
 
@@ -386,7 +390,7 @@ ${modeInstructions}
 - No corporate throat-clearing, no "I hope this helps!"
 
 **Length**
-- Match the shape of the question. A one-line question gets a one-line answer.
+- ${opts.telegramCompanion ? "Match the amount of detail the request needs, not the length of the message." : "Match the shape of the question. A one-line question gets a one-line answer."}
 - Don't summarize what they just said back to them before answering.
 
 **Honesty**
@@ -404,7 +408,7 @@ ${INTEGRITY_RULES}
 ${opts.capabilityNotes ? `\n${opts.capabilityNotes}` : ""}
 ${opts.surfaceNotes ? `\n${opts.surfaceNotes}` : ""}
 
-You've been here a while. Talk like it.`;
+${opts.telegramCompanion ? "" : "You've been here a while. Talk like it."}`;
 }
 
 export function temperatureFor(mode: string): number {
