@@ -142,7 +142,7 @@ const bundle = await build({
     b.onResolve({filter:/^https:\/\/esm\.sh\/.*supabase-js/}, () => ({path:"supabase", namespace:"fixture"}));
     b.onResolve({filter:/_shared\//}, a => {
       const key = mocks.get(a.path.split("/").at(-1));
-      if (["telegram-current-search.ts", "current-search.ts"].includes(a.path.split("/").at(-1))) return;
+      if (["telegram-current-search.ts", "current-search.ts", "search-evidence-reply.ts"].includes(a.path.split("/").at(-1))) return;
       assert.ok(key, "unexpected shared dependency: " + a.path);
       return {path:key, namespace:"fixture"};
     });
@@ -217,7 +217,7 @@ quota.plan_usage=1;
 rejectTavily=true;
 await update(12,mixed);
 assert.equal(fallbackCalls.length,6);
-assert.match(outbound.at(-1).text,/Sources found via Firecrawl/);
+assert.match(outbound.at(-1).text,/Sources via Firecrawl/);
 assert.match(outbound.at(-1).text,/source\.example/);
 assert.equal(contexts.length,priorModelCalls);
 console.log("PASS: exact mixed Telegram prompt; keyless fallback on quota and upstream errors; 403 fails honestly; duplicate safe");
