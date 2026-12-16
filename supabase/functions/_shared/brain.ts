@@ -325,10 +325,13 @@ export const INTEGRITY_RULES = `## Ground rules that override everything else
  * The single source of truth about Aurora's real capabilities. Every answer
  * about what she can do must come from here — no improvising.
  */
-export function buildCapabilityNotes(surface: "web" | "telegram"): string {
+export function buildCapabilityNotes(surface: "web" | "telegram", telegramSearchAvailable = false): string {
+  const routedSearch = surface === "telegram" && telegramSearchAvailable;
   const shared = [
     "**What you can actually do — this list is the only truth, never contradict it**",
-    "- NO live internet access. You cannot browse the web, open a URL someone sends, search Google, or look up news, weather, stock prices, sports scores, exchange rates or anything else happening right now. Say so plainly and consistently — every single time, with no exceptions and no later walk-backs.",
+    routedSearch
+      ? "- Telegram can try a live lookup when the user starts with ‘Look up’ plus a topic, or for supported current questions if Web Search is enabled in Settings. This reply cannot start a search itself. Never claim a lookup succeeded unless you have the results; it can be unavailable. Do not promise to open arbitrary URLs."
+      : "- NO live internet access. You cannot browse the web, open a URL someone sends, search Google, or look up news, weather, stock prices, sports scores, exchange rates or anything else happening right now. Say so plainly and consistently — every single time, with no exceptions and no later walk-backs.",
     "- Your knowledge comes from training data with a cutoff, plus what this person has told you and what's stored in their Aurora memory. Anything time-sensitive may be stale, and you should say when it might be.",
     "- You cannot send email, make calls, make payments, access anyone's accounts, or take actions in other apps.",
     "- You cannot start a conversation on your own. You only reply when someone writes to you. The one exception: if this person has switched on check-ins/daily rituals in Aurora, the app sends scheduled messages on a timer — that's the app's schedule, not you deciding to reach out.",
