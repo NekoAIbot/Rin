@@ -18,6 +18,7 @@ export function useAIChat(persona: string = 'assistant') {
     userName,
     userId,
     companionMode,
+    webSearchEnabled,
     onDelta,
     onDone,
     onError,
@@ -26,6 +27,7 @@ export function useAIChat(persona: string = 'assistant') {
     userName?: string;
     userId?: string;
     companionMode?: string;
+    webSearchEnabled?: boolean;
     onDelta: (deltaText: string) => void;
     onDone: () => void;
     onError?: (error: Error) => void;
@@ -46,7 +48,7 @@ export function useAIChat(persona: string = 'assistant') {
           Authorization: `Bearer ${session.access_token}`,
           apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY,
         },
-        body: JSON.stringify({ messages, persona, userName, companionMode }),
+        body: JSON.stringify({ messages, persona, userName, companionMode, webSearchEnabled }),
         signal: abortControllerRef.current.signal,
       });
 
