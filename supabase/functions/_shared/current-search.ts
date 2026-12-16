@@ -1,5 +1,5 @@
 /** Deliberate public lookups bypass private-memory enrichment and model guesses. */
-const NO_CURRENT_RESULTS = "I couldn't verify that from current sources. I won't guess.";
+export const NO_CURRENT_RESULTS = "I couldn't verify that from current sources. I won't guess.";
 const SEARCH_BUDGET_MS = 3000;
 
 export function currentSearchQuery(text: unknown): { query: string; explicit: boolean } | null {
