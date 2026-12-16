@@ -275,6 +275,25 @@ function getCompanionModeInstructions(mode: string): string {
   return modes[mode] || modes.assistant;
 }
 
+// Existing web builds do not send the setting yet. Resolve only the signed-in
+// user's saved preference; never look at conversation or memory for a lookup.
+async function searchEnabledForExistingClient(userId: string): Promise<boolean> {
+  const url = Deno.env.get("SUPABASE_URL");
+  const serverKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!url || !serverKey) return false;
+  try {
+    const { data, error } = await createClient(url, serverKey)
+      .from("user_settings")
+      .select("web_search_enabled")
+      .eq("user_id", userId)
+      .abortSignal(AbortSignal.timeout(800))
+      .maybeSingle();
+    return !error && data?.web_search_enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -288,7 +307,9 @@ serve(async (req) => {
     const latestTurn = Array.isArray(messages) ? messages.at(-1) : null;
     const searchQuery = latestTurn?.role === "user" ? currentSearchQuery(latestTurn.content) : null;
     if (searchQuery) {
-      const text = searchQuery.explicit || webSearchEnabled === true
+      const permitted = searchQuery.explicit || webSearchEnabled === true ||
+        (webSearchEnabled === undefined && await searchEnabledForExistingClient(userId));
+      const text = permitted
         ? await currentSearchReply(searchQuery.query, Deno.env.get("TAVILY_API_KEY") ?? "", req.signal)
         : "That needs a current source. Turn on Web Search in Settings, or ask me to search for it.";
       return new Response(textStream(text), {
