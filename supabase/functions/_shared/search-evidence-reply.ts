@@ -29,14 +29,51 @@ export function collectEvidence(input: unknown, excerptKey: "content" | "descrip
 }
 
 function answerIphone(query: string, rows: SearchEvidence[]) {
-  const apple = rows.find(row => /^(?:www\.)?apple\.com$/i.test(new URL(row.url).hostname));
-  const model = apple && /\biPhone (\d{1,2}) Pro\b/.exec(apple.excerpt)?.[0];
-  if (!model) return null;
-
-  const hasMax = apple.excerpt.includes(model + " Max");
-  const display = hasMax ? model + " and Pro Max" : model;
-  const statement = `Apple's store shows the ${display}.`;
-  const evidence = [apple];
+  const appleRows = rows.filter(row => /^(?:www\.)?apple\.com$/i.test(new URL(row.url).hostname));
+  const namedModel = /\biPhone (?:Duo|\d{1,2} Pro(?: Max)?)\b/i.exec(query)?.[0];
+  const proOnly = /\b(?:latest|newest|most recent)\s+(?:iPhone\s+Pro|Pro\s+iPhone)\b/i.test(query);
+  const mention = /\biPhone (?:Duo|\d{1,2} Pro(?: Max)?)\b/i;
+  // A store listing, the first search hit and a publication date are not release dates.
+  // Compare only Apple retail-debut reports where the model and date are in the same sentence.
+  const release = appleRows.flatMap(row => {
+    if (!/^\/(?:[a-z]{2}\/)?newsroom\/\d{4}\/\d{2}\//i.test(new URL(row.url).pathname)) return [];
+    const titleDate = /\bPHOTOS\s+(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})\b/i.exec(row.excerpt);
+    if (!titleDate) return [];
+    const [, month, day, year] = titleDate;
+    const sentence = row.excerpt.split(/[.!?](?:\s|$)/).find(part =>
+      new RegExp("\\b" + month + "\\s+" + day + "\\b", "i").test(part) &&
+      /\b(?:made its debut|debuted)\b/i.test(part) && /\bApple Store locations\b/i.test(part) && mention.test(part));
+    if (!sentence) return [];
+    const date = new Date(month + " " + day + ", " + year + " UTC");
+    if (!Number.isFinite(+date) || date.getUTCDate() !== Number(day) || +date > Date.now()) return [];
+    return [{ row, model: mention.exec(sentence)![0], date }];
+  }).sort((a, b) => +b.date - +a.date);
+  const candidates = proOnly ? release.filter(r => /\bPro\b/i.test(r.model)) : release;
+  const mostRecent = candidates[0];
+  const earlier = candidates.find(r => r.model.toLowerCase() !== mostRecent?.model.toLowerCase() && +r.date < +mostRecent.date);
+  const officialNamed = namedModel && appleRows.find(row =>
+    (row.title + " " + row.excerpt).toLowerCase().includes(namedModel.toLowerCase()) &&
+    (namedModel.toLowerCase().endsWith(" max") ||
+      new RegExp(namedModel + "(?!\\w|\\s+Max\\b)", "i").test(row.title + " " + row.excerpt)));
+  if (!namedModel && !(mostRecent && (earlier || proOnly))) {
+    const listed = [...new Set(appleRows.flatMap(row => (row.title + " " + row.excerpt).match(new RegExp(mention.source, "gi")) || []))];
+    return {
+      text: "I couldn't verify which iPhone was released most recently from these results." +
+        (listed.length ? " Apple lists " + listed.slice(0, 3).join(", ") + ", but a listing doesn't establish release order." : ""),
+      evidence: (appleRows.length ? appleRows : rows).slice(0, 2),
+    };
+  }
+  const apple = namedModel ? officialNamed : mostRecent.row;
+  const model = namedModel || mostRecent.model;
+  if (!apple) return null;
+  const formatDate = (date: Date) => date.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
+  const statement = !namedModel && earlier
+    ? "Of the models I could verify, the " + model + " reached Apple Stores more recently (" + formatDate(mostRecent.date) +
+      ") than the " + earlier.model + " (" + formatDate(earlier.date) + ")."
+    : !namedModel && proOnly && mostRecent
+      ? "The most recent Pro release I could verify was the " + model + " (" + formatDate(mostRecent.date) + ")."
+      : "Apple lists the " + model + ".";
+  const evidence = !namedModel && earlier ? [apple, earlier.row] : [apple];
   if (!/\b(price|cost|how much)\b/i.test(query)) return { text: statement, evidence };
 
   // Bind the amount directly to the named non-Max model, not to a different product in the snippet.
@@ -54,7 +91,7 @@ function answerIphone(query: string, rows: SearchEvidence[]) {
     if (wantedNigeria && !isNaira) continue;
     const label = mark === "$" ? `$${match[2]} (the snippet doesn't confirm the market)`
       : `${mark}${/^[A-Z]/i.test(mark) && !mark.endsWith("$") ? " " : ""}${match[2]}`;
-    if (row.url !== apple.url) evidence.push(row);
+    if (!evidence.some(source => source.url === row.url)) evidence.push(row);
     return { text: `${statement} ${row.title.startsWith("Best iPhone") ? "The review" : "A source"} lists the ${model} at ${label}.`, evidence };
   }
   return { text: statement + (wantedNigeria ? " I couldn't verify a current price in Nigeria."
