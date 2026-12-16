@@ -107,6 +107,9 @@ globalThis.Deno = { env: { get: () => "offline-only" }, serve: fn => { handler =
 let quota = { current_plan: "Researcher", paygo_limit: 0, plan_usage: 2, plan_limit: 1000 };
 let searches = [];
 let quotaReads = 0;
+let fallbackStatus = 403;
+let fallbackCalls = [];
+let rejectTavily = false;
 globalThis.fetch = async (url, opts) => {
   if (url === "https://api.tavily.com/usage") {
     quotaReads++;
@@ -115,8 +118,20 @@ globalThis.fetch = async (url, opts) => {
   if (url === "https://api.tavily.com/search") {
     const { query } = JSON.parse(opts.body);
     searches.push(query);
+    if (rejectTavily) return new Response(null, {status:429});
     return Response.json({results:[{title:"Synthetic source",content:"Synthetic current excerpt",url:
       query.includes("iPhone") ? "https://apple.example/latest" : "https://hardware.example/prices"}]});
+  }
+  if (url === "https://api.firecrawl.dev/v2/search") {
+    assert.equal(new Headers(opts.headers).has("Authorization"), false);
+    assert.equal(opts.redirect, "error");
+    const {query,limit,sources} = JSON.parse(opts.body);
+    assert.equal(limit,2);
+    assert.deepEqual(sources,["web"]);
+    fallbackCalls.push(query);
+    if (fallbackStatus !== 200) return new Response(null,{status:fallbackStatus});
+    return Response.json({success:true,data:{web:[{title:"Alternative synthetic source",
+      description:"Verified format, simulated excerpt",url:"https://source.example/item"}]}});
   }
   throw Error("offline test forbids all other network");
 };
@@ -188,7 +203,8 @@ assert.equal(searches.length,2,"duplicate must not burn a second credit");
 quota.paygo_limit=20;
 await update(9,mixed);
 assert.equal(searches.length,2);
-assert.match(outbound.at(-1).text,/available free search quota/);
+assert.match(outbound.at(-1).text,/couldn't verify that from current sources/);
+assert.equal(fallbackCalls.length,2,"Tavily overage must use only keyless fallback");
 quota.paygo_limit=0;
 quota.plan_usage=999;
 await update(10,mixed);
@@ -196,4 +212,12 @@ assert.equal(searches.length,2,"one known available credit must not start two lo
 await update(11,"How much is the latest iPhone?");
 assert.match(outbound.at(-1).text,/Turn on Web Search/);
 assert.equal(quotaReads,3,"implicit search without opt-in must not query the provider");
-console.log("PASS: exact two-question Telegram message, both sources, no stale model fallback, no paid overage, duplicate safe");
+fallbackStatus=200;
+quota.plan_usage=1;
+rejectTavily=true;
+await update(12,mixed);
+assert.equal(fallbackCalls.length,6);
+assert.match(outbound.at(-1).text,/Sources found via Firecrawl/);
+assert.match(outbound.at(-1).text,/source\.example/);
+assert.equal(contexts.length,priorModelCalls);
+console.log("PASS: exact mixed Telegram prompt; keyless fallback on quota and upstream errors; 403 fails honestly; duplicate safe");
