@@ -1,0 +1,20 @@
+name: Rin disposable browser smoke
+on:
+  push:
+    branches: ['rin-ci-public-smoke-once']
+    paths:
+      - '.github/workflows/rin-browser-smoke.yml'
+      - 'scripts/rin-public-browser-smoke.py'
+permissions:
+  contents: read
+jobs:
+  public-example-page:
+    if: github.repository == 'NekoAIbot/Rin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Render one public fixture using a fresh profile
+        run: python3 -I scripts/rin-public-browser-smoke.py
