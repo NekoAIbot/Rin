@@ -43,6 +43,7 @@ export function Home({ onNavigate }: HomeProps) {
   const { conversations } = useConversations();
   const [input, setInput] = useState("");
   const [conversing, setConversing] = useState(false);
+  const [startDictation, setStartDictation] = useState(false);
   const [preview, setPreview] = useState<ResolvedIntent | null>(null);
   const [now, setNow] = useState(() => new Date());
   const [pending, setPending] = useState<{
@@ -66,10 +67,10 @@ export function Home({ onNavigate }: HomeProps) {
   }, []);
 
   const openConversation = (prompt?: string, record = false) => {
+    setStartDictation(record);
     setConversing(true);
-    setTimeout(() => {
-      if (prompt) window.dispatchEvent(new CustomEvent("aurora:prompt", { detail: { prompt } }));
-      if (record) window.dispatchEvent(new CustomEvent("aurora:record"));
+    if (prompt) setTimeout(() => {
+      window.dispatchEvent(new CustomEvent("aurora:prompt", { detail: { prompt } }));
     }, 220);
   };
 
@@ -116,7 +117,7 @@ export function Home({ onNavigate }: HomeProps) {
           </Button>
         </div>
         <div className="min-h-0 flex-1">
-          <ChatWindow />
+          <ChatWindow startDictationOnOpen={startDictation} />
         </div>
       </div>
     );
@@ -241,7 +242,7 @@ export function Home({ onNavigate }: HomeProps) {
               </Button>
               <div className="flex-1" />
               <Button
-                variant="ghost" size="icon" aria-label="Talk to Aurora"
+                variant="ghost" size="icon" aria-label="Dictate in Rin"
                 className="h-10 w-10 rounded-full text-muted-foreground hover:text-foreground"
                 onClick={() => openConversation(undefined, true)}
               >

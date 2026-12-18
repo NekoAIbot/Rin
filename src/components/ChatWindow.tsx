@@ -15,7 +15,10 @@ import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
 import { ChatMessageProps } from "./ChatMessage";
 
-export function ChatWindow() {
+export function ChatWindow({ active = true, startDictationOnOpen = false }: {
+  active?: boolean;
+  startDictationOnOpen?: boolean;
+}) {
   const initialGreetingRef = useRef(false);
   const [displayMessages, setDisplayMessages] = useState<ChatMessageProps[]>([]);
   const [inputText, setInputText] = useState("");
@@ -65,31 +68,27 @@ export function ChatWindow() {
     }
   };
 
-  const { startRecognition, stopRecognition, isTranscribing } = useSpeechRecognition({
+  const canUseMic = active && Boolean(user?.id);
+  const { phase: dictationPhase, startRecognition, toggleRecognition, cancelRecognition } = useSpeechRecognition({
+    enabled: canUseMic,
+    scope: `${user?.id ?? "signed-out"}:${currentConversation?.id ?? "new"}`,
     onResult: (transcript) => {
-      setInputText(transcript);
-      setTimeout(() => handleSendMessage(transcript), 200);
+      // Dictation is draft-only. Preserve anything typed while recording or transcribing.
+      setInputText((draft) => draft.trim() ? draft + (/\s$/.test(draft) ? "" : " ") + transcript : transcript);
     },
-    onInterim: (transcript) => setInputText(transcript),
-    onError: (error) => {
-      console.error("Speech recognition error:", error);
-      setIsRecording(false);
-    },
-    onEnd: () => {
-      setIsRecording(false);
-    }
   });
+  const initialMicRequest = useRef(false);
+  useEffect(() => {
+    if (!startDictationOnOpen || !canUseMic || initialMicRequest.current) return;
+    // Submit the single explicit Home mic action only after the real Chat is visible.
+    const timer = setTimeout(() => {
+      initialMicRequest.current = true;
+      void startRecognition();
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [canUseMic, startDictationOnOpen, startRecognition]);
 
-  const {
-    isRecording,
-    setIsRecording,
-    setIsTalking,
-    isTalking,
-    isVoiceEnabled,
-    setIsVoiceEnabled,
-    toggleRecording,
-    toggleVoice
-  } = useVoiceControls(startRecognition, stopRecognition, cancelSpeech);
+  const { setIsTalking, isTalking, isVoiceEnabled, setIsVoiceEnabled, toggleVoice } = useVoiceControls(cancelSpeech);
 
   useEffect(() => {
     setIsVoiceEnabled(settings.voice_enabled);
@@ -124,6 +123,7 @@ export function ChatWindow() {
   }, [displayMessages, settings.voice_enabled]);
 
   const handleNewConversation = async () => {
+    cancelRecognition();
     await createConversation();
     initialGreetingRef.current = false;
   };
@@ -134,18 +134,16 @@ export function ChatWindow() {
       const prompt = (e as CustomEvent).detail?.prompt;
       if (typeof prompt === "string" && prompt.trim()) handleSendMessage(prompt);
     };
-    const onRecord = () => toggleRecording();
     window.addEventListener("aurora:prompt", onPrompt as EventListener);
-    window.addEventListener("aurora:record", onRecord);
     return () => {
       window.removeEventListener("aurora:prompt", onPrompt as EventListener);
-      window.removeEventListener("aurora:record", onRecord);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayMessages, currentConversation, settings.companion_mode]);
+  }, [displayMessages, currentConversation, settings.companion_mode, active, dictationPhase]);
 
 
   const handleSendMessage = async (overrideText?: string) => {
+    if (!active || dictationPhase !== "idle") return;
     const messageText = overrideText || inputText;
     if (!messageText.trim()) return;
 
@@ -262,9 +260,15 @@ export function ChatWindow() {
       <ConversationHistory
         conversations={conversations}
         currentConversation={currentConversation}
-        onSelectConversation={selectConversation}
+        onSelectConversation={(conversation) => {
+          if (conversation.id !== currentConversation?.id) cancelRecognition();
+          return selectConversation(conversation);
+        }}
         onNewConversation={handleNewConversation}
-        onDeleteConversation={deleteConversation}
+        onDeleteConversation={(id) => {
+          if (id === currentConversation?.id) cancelRecognition();
+          return deleteConversation(id);
+        }}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
       />
@@ -280,12 +284,13 @@ export function ChatWindow() {
           inputText={inputText}
           onInputChange={setInputText}
           onSend={() => handleSendMessage()}
-          onToggleRecording={toggleRecording}
+          onToggleRecording={toggleRecognition}
+          onCancelRecording={cancelRecognition}
+          microphoneEnabled={canUseMic}
+          dictationPhase={dictationPhase}
           onToggleVoice={toggleVoice}
-          isRecording={isRecording}
           isVoiceEnabled={isVoiceEnabled}
           isTalking={isTalking}
-          isTranscribing={isTranscribing}
         />
       </div>
     </div>

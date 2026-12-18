@@ -83,7 +83,7 @@ export default function Workspace() {
                 m.value === "create" ? "overflow-hidden" : "overflow-y-auto",
               )}
             >
-              {m.value === "create" && <ChatWindow />}
+              {m.value === "create" && <ChatWindow active={tab === "create"} />}
               {m.value === "visual" && <Multimodal />}
               {m.value === "documents" && <Reports />}
             </div>

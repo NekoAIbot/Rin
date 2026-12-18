@@ -2,8 +2,8 @@
 // Accepts multipart/form-data with an "audio" file field; returns { text }.
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { requireUser, isAuthResponse, corsHeaders as baseCors } from "./_shared/auth.ts";
-import { transcribe as transcribeAudio } from "./_shared/ai.ts";
+import { requireUser, isAuthResponse, corsHeaders as baseCors } from "../_shared/auth.ts";
+import { transcribe as transcribeAudio } from "../_shared/ai.ts";
 
 /** Deno has no Buffer; convert bytes to base64 in chunks to stay under arg limits. */
 function toBase64(bytes: Uint8Array): string {
@@ -19,19 +19,20 @@ const corsHeaders = { ...baseCors, "Access-Control-Allow-Methods": "POST, OPTION
 
 const MAX_BYTES = 24 * 1024 * 1024; // 24 MiB
 
-function extFromMime(mime: string): string {
-  const base = (mime || "").split(";")[0].trim().toLowerCase();
-  switch (base) {
-    case "audio/webm": return "webm";
-    case "audio/ogg": return "ogg";
+// Normalize the known audio containers instead of labelling unknown bytes as WebM.
+function audioFormat(mime: string) {
+  switch (mime.split(";")[0].trim().toLowerCase()) {
+    case "audio/webm": return { mime: "audio/webm", ext: "webm" };
+    case "audio/ogg": return { mime: "audio/ogg", ext: "ogg" };
     case "audio/mp4":
     case "audio/x-m4a":
-    case "audio/m4a": return "m4a";
-    case "audio/mpeg": return "mp3";
+    case "audio/m4a": return { mime: "audio/m4a", ext: "m4a" };
+    case "audio/mp3":
+    case "audio/mpeg": return { mime: "audio/mpeg", ext: "mp3" };
     case "audio/wav":
     case "audio/x-wav":
-    case "audio/wave": return "wav";
-    default: return "webm";
+    case "audio/wave": return { mime: "audio/wav", ext: "wav" };
+    default: return null;
   }
 }
 
@@ -78,7 +79,13 @@ Deno.serve(async (req) => {
     });
   }
 
-  const filename = (audio as File).name || `recording.${extFromMime(audio.type)}`;
+  const format = audioFormat(audio.type);
+  if (!format) {
+    return new Response(JSON.stringify({ error: "Unsupported audio format" }), {
+      status: 415,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
 
   try {
     const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
@@ -90,14 +97,14 @@ Deno.serve(async (req) => {
     const bytes = new Uint8Array(await audio.arrayBuffer());
     const result = await transcribeAudio(
       toBase64(bytes),
-      audio.type || "audio/webm",
+      format.mime,
       supabase,
-      `transcribe:${filename}`,
+      `transcribe:${format.ext}`,
     );
 
     // ai.ts returns empty text when Gemini fails — never a guessed transcript.
     if (!result.text) {
-      console.error("Transcription failed:", result.attempts);
+      console.error("Transcription provider returned no text.");
       return new Response(JSON.stringify({ error: "Transcription failed" }), {
         status: 502,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
