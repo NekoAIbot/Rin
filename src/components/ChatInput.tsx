@@ -1,7 +1,8 @@
 import { Button } from "@/components/ui/button";
-import { Mic, ArrowUp, Volume2, VolumeX, Square, Loader2 } from "lucide-react";
-import { useRef, useEffect } from "react";
+import { Mic, ArrowUp, Volume2, VolumeX, Square, Loader2, X, ImageIcon } from "lucide-react";
+import { useRef, useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
+import { ImagePickerButtons } from "./chat/ImagePickerButtons";
 
 interface ChatInputProps {
   inputText: string;
@@ -13,6 +14,12 @@ interface ChatInputProps {
   isVoiceEnabled: boolean;
   isTalking: boolean;
   isTranscribing?: boolean;
+  attachment?: File | null;
+  attachmentScope?: string;
+  isImageSending?: boolean;
+  onPickImage?: (file: File) => void;
+  onInvalidImage?: (message: string) => void;
+  onRemoveImage?: () => void;
 }
 
 export function ChatInput({
@@ -24,8 +31,26 @@ export function ChatInput({
   isRecording,
   isVoiceEnabled,
   isTranscribing,
+  attachment,
+  attachmentScope,
+  isImageSending,
+  onPickImage,
+  onInvalidImage,
+  onRemoveImage,
 }: ChatInputProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
+
+  useEffect(() => {
+    if (!attachment) {
+      setPreview(null);
+      return;
+    }
+    const url = URL.createObjectURL(attachment);
+    setPreview({ file: attachment, url });
+    return () => URL.revokeObjectURL(url);
+  }, [attachment]);
+  const canSend = (inputText.trim().length > 0 || !!attachment) && !isTranscribing && !isImageSending;
 
   useEffect(() => {
     if (textareaRef.current) {
@@ -39,13 +64,12 @@ export function ChatInput({
   }, []);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      onSend();
+      if (canSend) onSend();
     }
   };
 
-  const canSend = inputText.trim().length > 0 && !isTranscribing;
 
   return (
     <div className="px-3 sm:px-4 pt-2 pb-3 safe-pb bg-gradient-to-t from-background via-background/95 to-transparent">
@@ -73,6 +97,26 @@ export function ChatInput({
       )}
 
       <div className="max-w-3xl mx-auto">
+        {onPickImage && onInvalidImage && (
+          <div className="mb-1 flex items-center gap-2">
+            <ImagePickerButtons key={attachmentScope} onPick={onPickImage} onInvalid={onInvalidImage}
+              disabled={isRecording || isTranscribing || isImageSending} />
+            {attachment && (
+              <div className="min-w-0 flex items-center gap-2 rounded-xl border border-border/60 px-2 py-1">
+                {preview?.file === attachment ? (
+                  <img src={preview.url} alt="Selected image preview" className="h-8 w-8 rounded object-cover"
+                    onError={() => setPreview(null)} />
+                ) : <ImageIcon className="h-5 w-5 shrink-0" aria-hidden />}
+                <span className="truncate text-xs">{attachment.name || "Image"}</span>
+                <Button type="button" size="icon" variant="ghost" className="h-7 w-7 shrink-0"
+                  onClick={onRemoveImage} disabled={isImageSending} aria-label="Remove image">
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+            )}
+            {isImageSending && <span role="status" className="text-xs text-muted-foreground">Analyzing image…</span>}
+          </div>
+        )}
         <div
           className={cn(
             "relative flex items-end gap-1.5 p-2 rounded-[26px] border bg-card/90 backdrop-blur-xl shadow-paper transition-all",
@@ -100,7 +144,7 @@ export function ChatInput({
             placeholder={
               isTranscribing ? "Transcribing your voice…" : isRecording ? "Listening…" : "Message Aurora"
             }
-            disabled={isTranscribing}
+            disabled={isTranscribing || isImageSending}
             rows={1}
             className="flex-1 min-h-[36px] max-h-[200px] resize-none bg-transparent border-0 outline-none focus:outline-none px-1.5 py-2 text-[15px] leading-snug placeholder:text-muted-foreground/60 disabled:opacity-60"
           />
@@ -116,7 +160,7 @@ export function ChatInput({
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60",
             )}
             onClick={onToggleRecording}
-            disabled={isTranscribing}
+            disabled={isTranscribing || isImageSending || !!attachment}
             aria-label={isRecording ? "Stop recording" : "Voice input"}
           >
             {isTranscribing ? (

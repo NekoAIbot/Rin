@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUp, Mic, Camera, Paperclip, ChevronLeft, ShieldCheck, Wifi, WifiOff, Battery } from "lucide-react";
+import { ArrowUp, Mic, ChevronLeft, ShieldCheck, Wifi, WifiOff, Battery } from "lucide-react";
 import { ChatWindow } from "@/components/ChatWindow";
+import { ImagePickerButtons } from "@/components/chat/ImagePickerButtons";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -43,6 +44,7 @@ export function Home({ onNavigate }: HomeProps) {
   const { conversations } = useConversations();
   const [input, setInput] = useState("");
   const [conversing, setConversing] = useState(false);
+  const [chatImage, setChatImage] = useState<File | null>(null);
   const [preview, setPreview] = useState<ResolvedIntent | null>(null);
   const [now, setNow] = useState(() => new Date());
   const [pending, setPending] = useState<{
@@ -65,7 +67,13 @@ export function Home({ onNavigate }: HomeProps) {
     }
   }, []);
 
+  const attachToChat = (file: File) => {
+    setChatImage(file);
+    setConversing(true);
+  };
+
   const openConversation = (prompt?: string, record = false) => {
+    setChatImage(null);
     setConversing(true);
     setTimeout(() => {
       if (prompt) window.dispatchEvent(new CustomEvent("aurora:prompt", { detail: { prompt } }));
@@ -111,12 +119,16 @@ export function Home({ onNavigate }: HomeProps) {
     return (
       <div className="flex h-full flex-col">
         <div className="flex items-center gap-2 px-3 py-2">
-          <Button variant="ghost" size="sm" className="rounded-full" onClick={() => setConversing(false)}>
+          <Button variant="ghost" size="sm" className="rounded-full" onClick={() => { setChatImage(null); setConversing(false); }}>
             <ChevronLeft className="mr-1 h-4 w-4" /> Home
           </Button>
         </div>
         <div className="min-h-0 flex-1">
-          <ChatWindow />
+          <ChatWindow
+            initialImage={chatImage}
+            initialDraft={chatImage ? input : undefined}
+            onImageSent={() => { setChatImage(null); handleChange(""); }}
+          />
         </div>
       </div>
     );
@@ -225,20 +237,7 @@ export function Home({ onNavigate }: HomeProps) {
               className="w-full resize-none bg-transparent px-5 pt-4 pb-1 text-[16px] leading-relaxed outline-none placeholder:text-muted-foreground/70"
             />
             <div className="flex items-center gap-1 px-3 pb-3">
-              <Button
-                variant="ghost" size="icon" aria-label="Attach a file"
-                className="h-9 w-9 rounded-full text-muted-foreground hover:text-foreground"
-                onClick={() => onNavigate("workspace")}
-              >
-                <Paperclip className="h-[18px] w-[18px]" />
-              </Button>
-              <Button
-                variant="ghost" size="icon" aria-label="Use the camera"
-                className="h-9 w-9 rounded-full text-muted-foreground hover:text-foreground"
-                onClick={() => onNavigate("workspace")}
-              >
-                <Camera className="h-[18px] w-[18px]" />
-              </Button>
+              <ImagePickerButtons onPick={attachToChat} onInvalid={(message) => toast.error(message)} />
               <div className="flex-1" />
               <Button
                 variant="ghost" size="icon" aria-label="Talk to Aurora"

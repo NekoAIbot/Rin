@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { readImageAttachment } from "@/lib/readImageAttachment";
+import type { Conversation } from "@/hooks/useConversations";
 import { ChatInput } from "./ChatInput";
 import { Messages } from "./chat/Messages";
 import { ConversationHistory } from "./ConversationHistory";
@@ -15,10 +17,21 @@ import { useAuth } from "@/hooks/useAuth";
 import { toast } from "sonner";
 import { ChatMessageProps } from "./ChatMessage";
 
-export function ChatWindow() {
+export function ChatWindow({
+  initialImage = null, initialDraft = "", onImageSent,
+}: {
+  initialImage?: File | null;
+  initialDraft?: string;
+  onImageSent?: () => void;
+} = {}) {
   const initialGreetingRef = useRef(false);
   const [displayMessages, setDisplayMessages] = useState<ChatMessageProps[]>([]);
-  const [inputText, setInputText] = useState("");
+  const [inputText, setInputText] = useState(initialDraft);
+  const [attachment, setAttachment] = useState<File | null>(initialImage);
+  const [isImageSending, setIsImageSending] = useState(false);
+  const imageRequest = useRef<AbortController | null>(null);
+  const attachmentRef = useRef<File | null>(initialImage);
+  const imageOwner = useRef<string | undefined>();
   const [isLoading, setIsLoading] = useState(false);
   // Chat history sidebar is LOCKED collapsed by default — user opens it manually.
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(true);
@@ -31,11 +44,49 @@ export function ChatWindow() {
     conversations,
     currentConversation,
     messages: dbMessages,
+    isLoading: isConversationLoading,
     createConversation,
     selectConversation,
     addMessage,
+    addImageExchange,
     deleteConversation
   } = useConversations();
+
+  useLayoutEffect(() => {
+    if (imageOwner.current && imageOwner.current !== user?.id) {
+      imageRequest.current?.abort();
+      imageRequest.current = null;
+      attachmentRef.current = null;
+      setAttachment(null);
+      setInputText("");
+      setIsImageSending(false);
+    }
+    imageOwner.current = user?.id;
+    return () => imageRequest.current?.abort();
+  }, [user?.id]);
+
+  const pickImage = (file: File | null) => {
+    attachmentRef.current = file;
+    setAttachment(file);
+  };
+
+  const discardScopedImage = () => {
+    imageRequest.current?.abort();
+    imageRequest.current = null;
+    setIsImageSending(false);
+    if (attachmentRef.current) setInputText("");
+    pickImage(null);
+  };
+
+  const chooseConversation = (conversation: Conversation) => {
+    if (conversation.id !== currentConversation?.id) discardScopedImage();
+    return selectConversation(conversation);
+  };
+
+  const removeConversation = (conversationId: string) => {
+    if (conversationId === currentConversation?.id) discardScopedImage();
+    return deleteConversation(conversationId);
+  };
 
   const { streamChat, isStreaming } = useAIChat(settings.active_persona);
   const { analyzeEmotion, extractMemory } = useMemorySystem();
@@ -124,6 +175,7 @@ export function ChatWindow() {
   }, [displayMessages, settings.voice_enabled]);
 
   const handleNewConversation = async () => {
+    discardScopedImage();
     await createConversation();
     initialGreetingRef.current = false;
   };
@@ -145,7 +197,69 @@ export function ChatWindow() {
   }, [displayMessages, currentConversation, settings.companion_mode]);
 
 
+  const sendImage = async (file: File, prompt: string) => {
+    if (imageRequest.current || isLoading || isStreaming || isConversationLoading) return;
+    if (!user?.id) {
+      toast.error("Sign in to send an image.");
+      return;
+    }
+    if (prompt.length > 4000) {
+      toast.error("Use an image question no longer than 4,000 characters.");
+      return;
+    }
+    const controller = new AbortController();
+    imageRequest.current = controller;
+    setIsImageSending(true);
+    const isCurrent = () => imageRequest.current === controller && !controller.signal.aborted;
+    let saving = false;
+    try {
+      const imageData = await readImageAttachment(file, controller.signal);
+      if (!isCurrent()) return;
+      const { supabase } = await import("@/integrations/supabase/client");
+      if (!isCurrent()) return;
+      const { data, error } = await supabase.functions.invoke<{ result?: string }>("multimodal", {
+        body: { action: "analyze", image_data: imageData, ...(prompt ? { prompt } : {}) },
+        signal: controller.signal,
+        timeout: 30000,
+      });
+      if (!isCurrent()) return;
+      if (error || typeof data?.result !== "string" || !data.result.trim()) {
+        toast.error("Image analysis didn't finish. Your image and draft are still here.");
+        return;
+      }
+      const conversationId = currentConversation?.id
+        ?? (await createConversation(prompt.slice(0, 50) || "Image analysis", controller.signal))?.id;
+      if (!isCurrent() || !conversationId) return;
+      saving = true;
+      const saved = await addImageExchange(conversationId, prompt, data.result, controller.signal);
+      if (!isCurrent()) return;
+      if (!saved) {
+        toast.error("Rin couldn't confirm the image reply was saved. Check this conversation before retrying.");
+        return;
+      }
+      pickImage(null);
+      setInputText("");
+      onImageSent?.();
+    } catch {
+      if (isCurrent()) {
+        toast.error(saving
+          ? "Rin couldn't confirm the image reply was saved. Check this conversation before retrying."
+          : "Rin couldn't read this image. Your image and draft are still here.");
+      }
+    } finally {
+      if (imageRequest.current === controller) {
+        imageRequest.current = null;
+        if (!controller.signal.aborted) setIsImageSending(false);
+      }
+    }
+  };
+
   const handleSendMessage = async (overrideText?: string) => {
+    // Shortcuts and dictation must never send an attached image implicitly.
+    if (attachmentRef.current) {
+      if (overrideText === undefined) await sendImage(attachmentRef.current, inputText.trim());
+      return;
+    }
     const messageText = overrideText || inputText;
     if (!messageText.trim()) return;
 
@@ -262,9 +376,9 @@ export function ChatWindow() {
       <ConversationHistory
         conversations={conversations}
         currentConversation={currentConversation}
-        onSelectConversation={selectConversation}
+        onSelectConversation={chooseConversation}
         onNewConversation={handleNewConversation}
-        onDeleteConversation={deleteConversation}
+        onDeleteConversation={removeConversation}
         isCollapsed={isSidebarCollapsed}
         onToggleCollapse={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
       />
@@ -286,6 +400,12 @@ export function ChatWindow() {
           isVoiceEnabled={isVoiceEnabled}
           isTalking={isTalking}
           isTranscribing={isTranscribing}
+          attachment={attachment}
+          attachmentScope={`${user?.id ?? "anonymous"}:${currentConversation?.id ?? "new"}`}
+          isImageSending={isImageSending}
+          onPickImage={pickImage}
+          onInvalidImage={(message) => toast.error(message)}
+          onRemoveImage={() => pickImage(null)}
         />
       </div>
     </div>
