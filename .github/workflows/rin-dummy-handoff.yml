@@ -1,0 +1,26 @@
+name: Rin dummy Chrome handoff
+on:
+  push:
+    branches: ['rin-ci-dummy-handoff-once']
+    paths:
+      - '.github/workflows/rin-dummy-handoff.yml'
+      - 'scripts/rin-dummy-chrome-handoff.mjs'
+permissions:
+  contents: read
+jobs:
+  dummy-chrome-handoff:
+    if: github.repository == 'NekoAIbot/Rin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise a private observer cutoff on a local Chrome fixture
+        run: node scripts/rin-dummy-chrome-handoff.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rin-dummy-chrome-before-and-after
+          path: ${{ runner.temp }}/rin-dummy-chrome-proof/*.png
+          if-no-files-found: error
+          retention-days: 1
