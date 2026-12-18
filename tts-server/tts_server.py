@@ -3,7 +3,7 @@
 Rin TTS server — self-hosted Piper wrapper behind a Cloudflare quick tunnel.
 Runs INSIDE the debian proot container (piper + onnxruntime live there).
 
-POST /speak  {"text": "..."}  -> audio/wav bytes
+POST /speak  {"text": "..."}  -> audio/wav by default, Ogg/Opus only on explicit Accept
   Requires X-TTS-Secret header matching TTS_SHARED_SECRET from /root/.rin-tts-env.
 GET  /health -> {"ok": true, "voice": ...}
 
@@ -84,6 +84,40 @@ def synthesize(text: str) -> bytes:
             os.unlink(out_path)
         except OSError:
             pass
+
+
+def encode_telegram_opus(wav: bytes) -> bytes:
+    """Transcode a local Piper WAV to a Telegram-compatible mono Ogg/Opus file."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-f", "wav", "-i", "pipe:0", "-map", "0:a:0", "-vn", "-ac", "1",
+             "-c:a", "libopus", "-application", "voip", "-b:a", "32k",
+             "-f", "ogg", "pipe:1"],
+            input=wav, capture_output=True, timeout=6, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Opus encoding unavailable") from exc
+    if not proc.stdout.startswith(b"OggS") or b"OpusHead" not in proc.stdout[:512]:
+        raise RuntimeError("Encoder did not produce Ogg/Opus")
+    return proc.stdout
+
+
+def accepts_telegram_opus(accept_header: str) -> bool:
+    """Preserve WAV for old clients; use Opus only on an explicit request."""
+    for value in accept_header.split(","):
+        parts = [part.strip().lower() for part in value.split(";")]
+        if parts[0] != "audio/ogg":
+            continue
+        for param in parts[1:]:
+            key, _, weight = param.partition("=")
+            if key.strip() == "q":
+                try:
+                    return float(weight) > 0
+                except ValueError:
+                    return False
+        return True
+    return False
 
 
 def verify_piper() -> str:
@@ -191,11 +225,21 @@ class Handler(BaseHTTPRequestHandler):
             if len(text) > 1800:
                 text = text[:1800]
             wav = synthesize(text)
+            wants_opus = accepts_telegram_opus(self.headers.get("Accept", ""))
+            if wants_opus:
+                try:
+                    audio = encode_telegram_opus(wav)
+                except RuntimeError:
+                    self._deny("Opus voice encoding unavailable", 503)
+                    return
+            else:
+                audio = wav
             self.send_response(200)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Content-Length", str(len(wav)))
+            self.send_header("Content-Type", "audio/ogg" if wants_opus else "audio/wav")
+            self.send_header("Vary", "Accept")
+            self.send_header("Content-Length", str(len(audio)))
             self.end_headers()
-            self.wfile.write(wav)
+            self.wfile.write(audio)
         except Exception as e:
             print(f"[speak] error: {e}", file=sys.stderr)
             self.send_response(500)

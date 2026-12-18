@@ -7,10 +7,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { Image as ImageIcon, Upload, Download, RefreshCcw, Search, FileText, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { rinMediaError } from "@/lib/rinMediaError";
 
 export function Multimodal() {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [generatedImage, setGeneratedImage] = useState<string | null>(null);
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const generating = useRef(false);
   const [imageDescription, setImageDescription] = useState("");
   const [imageAnalysis, setImageAnalysis] = useState<string | null>(null);
   const [ocrResult, setOcrResult] = useState<string | null>(null);
@@ -45,7 +48,7 @@ export function Multimodal() {
     const { data, error } = await supabase.functions.invoke("multimodal", {
       body: { action, image_data, prompt },
     });
-    if (error) throw new Error(error.message);
+    if (error) throw new Error(await rinMediaError(error, "analysis", "Image analysis didn’t finish."));
     return data;
   };
   
@@ -54,6 +57,7 @@ export function Multimodal() {
     setIsProcessing(true);
     try {
       const data = await callMultimodal("analyze", selectedImage);
+      if (typeof data?.result !== "string" || !data.result.trim()) throw new Error("Rin didn’t receive an analysis.");
       setImageAnalysis(data.result);
       toast.success("Image analysis complete");
     } catch (err) {
@@ -64,19 +68,32 @@ export function Multimodal() {
   };
   
   const handleGenerateImage = async () => {
-    if (!imageDescription.trim()) { toast.error("Please enter a description"); return; }
+    const prompt = imageDescription.trim();
+    if (generating.current || !prompt) return;
+    generating.current = true;
     setIsProcessing(true);
+    setGeneratedImage(null);
+    setGenerationError(null);
     try {
-      const data = await callMultimodal("generate", undefined, imageDescription);
-      if (data.image_url) {
-        setGeneratedImage(data.image_url);
-        toast.success("Image generated!");
-      } else {
-        toast.error("No image was generated. Try a different prompt.");
+      const { data, error } = await supabase.functions.invoke<{ image_url?: string }>("multimodal", {
+        body: { action: "generate", prompt },
+        timeout: 70000,
+      });
+      if (error) {
+        setGenerationError(await rinMediaError(error, "generation", "Rin couldn’t generate an image. Try again later."));
+        return;
       }
-    } catch (err) {
-      toast.error("Generation failed: " + (err instanceof Error ? err.message : "Unknown error"));
+      if (typeof data?.image_url !== "string" || data.image_url.length > 1_500_022 ||
+          !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/.test(data.image_url)) {
+        setGenerationError("Rin didn’t receive a usable PNG image.");
+        return;
+      }
+      setGeneratedImage(data.image_url);
+      toast.success("Image generated.");
+    } catch {
+      setGenerationError("Rin couldn’t reach the image generator. Try again later.");
     } finally {
+      generating.current = false;
       setIsProcessing(false);
     }
   };
@@ -86,6 +103,7 @@ export function Multimodal() {
     setIsProcessing(true);
     try {
       const data = await callMultimodal("ocr", ocrImage);
+      if (typeof data?.result !== "string" || !data.result.trim()) throw new Error("Rin didn’t receive extracted text.");
       setOcrResult(data.result);
       toast.success("Text extraction complete");
     } catch (err) {
@@ -99,7 +117,7 @@ export function Multimodal() {
     if (!generatedImage) return;
     const link = document.createElement("a");
     link.href = generatedImage;
-    link.download = `aurora-generated-${Date.now()}.png`;
+    link.download = `rin-generated-${Date.now()}.png`;
     link.click();
   };
   
@@ -125,8 +143,8 @@ export function Multimodal() {
   return (
     <div className="p-6 container mx-auto">
       <header className="mb-8">
-        <h1 className="text-3xl font-bold mb-2">Multimodal Interface</h1>
-        <p className="text-muted-foreground">Process and generate visual information with AI</p>
+        <h1 className="text-3xl font-bold mb-2">Rin’s image tools</h1>
+        <p className="text-muted-foreground">Analyze images, read text from photos, or generate a new image.</p>
       </header>
       
       <Tabs defaultValue="analyze">
@@ -204,11 +222,14 @@ export function Multimodal() {
                   <label htmlFor="description" className="text-sm font-medium mb-2">Image Description</label>
                   <Textarea
                     id="description"
-                    placeholder="Describe the image you want to generate..."
+                    placeholder="Describe the image you want to generate…"
+                    maxLength={4000}
+                    disabled={isProcessing}
                     value={imageDescription}
                     onChange={(e) => setImageDescription(e.target.value)}
                     className="min-h-32 mb-4"
                   />
+                  {generationError && <p role="alert" className="mb-3 text-sm text-destructive">{generationError}</p>}
                   <Button onClick={handleGenerateImage} disabled={isProcessing || !imageDescription.trim()}>
                     {isProcessing ? <ProcessingSpinner text="Generating..." /> : (
                       <><ImageIcon className="h-4 w-4 mr-2" /> Generate Image</>
@@ -220,7 +241,8 @@ export function Multimodal() {
                   {generatedImage ? (
                     <>
                       <div className="relative aspect-video rounded-md overflow-hidden border border-input mb-4">
-                        <img src={generatedImage} alt="Generated" className="object-contain w-full h-full" />
+                        <img src={generatedImage} alt="Generated image" className="object-contain w-full h-full"
+                          onError={() => { setGeneratedImage(null); setGenerationError("The generated image couldn’t be displayed."); }} />
                       </div>
                       <Button variant="outline" size="sm" className="w-fit" onClick={handleDownload}>
                         <Download className="h-4 w-4 mr-2" /> Save Image

@@ -9,16 +9,16 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   botToken, webhookSecret, safeEqual,
-  sendMessage, sendChatAction, downloadFile, sendVoiceReply,
-} from "./_shared/telegram.ts";
+  sendMessage, sendChatAction, downloadFile, sendVoiceReply, readTelegramMedia,
+} from "../_shared/telegram.ts";
 import {
   buildCognitiveState, buildContextBlock, buildSystemPrompt, buildCapabilityNotes,
   emojiGuidanceFor, retrieveRelevantMemories, temperatureFor,
-} from "./_shared/brain.ts";
-import { embedOne } from "./_shared/embed.ts";
-import { detectAction, runAction } from "./_shared/nl-actions.ts";
-import { extractAndStore } from "./_shared/passive-memory.ts";
-import { generateWithFallback, geminiText, MODELS, transcribe, describeImage } from "./_shared/ai.ts";
+} from "../_shared/brain.ts";
+import { embedOne } from "../_shared/embed.ts";
+import { detectAction, runAction } from "../_shared/nl-actions.ts";
+import { extractAndStore } from "../_shared/passive-memory.ts";
+import { generateWithFallback, geminiText, MODELS, transcribeTelegramMedia, describeTelegramMedia } from "../_shared/ai.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Any = any;
@@ -301,50 +301,71 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-const AUDIO_MIME: Record<string, string> = {
-  ogg: "audio/ogg", oga: "audio/ogg", opus: "audio/ogg",
-  mp3: "audio/mpeg", m4a: "audio/mp4", mp4: "audio/mp4",
-  wav: "audio/wav", webm: "audio/webm", flac: "audio/flac",
-};
+const MAX_AUDIO_BYTES = 6 * 1024 * 1024;
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 
-/**
- * Speech-to-text via Gemini multimodal (audio-in-prompt).
- * Uses MODELS.chat (gemini-3.6-flash) which supports inlineData audio.
- *
- * Named `transcribeAudio`, not `transcribe`: this is an adapter that base64s
- * raw bytes before delegating to the imported `transcribe` from ai.ts. Sharing
- * that import's name made this function call itself.
- *
- * `supabase` is passed in rather than read from module scope -- there is no
- * module-level client here, only the handler's at the top of the request, so
- * referencing it bare threw a ReferenceError before the delegate was reached.
- */
-async function transcribeAudio(
-  supabase: Any,
-  bytes: Uint8Array,
-  filename: string,
-  declaredMime?: string,
-): Promise<{ text: string; failed: boolean; reason?: string }> {
-  const ext = (filename.split(".").pop() || "ogg").toLowerCase();
-  const mime = declaredMime || AUDIO_MIME[ext] || "audio/ogg";
+function startsAt(bytes: Uint8Array, text: string, offset = 0): boolean {
+  return offset + text.length <= bytes.length &&
+    [...text].every((char, i) => bytes[offset + i] === char.charCodeAt(0));
+}
+
+function base64Bytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(binary);
+}
+
+function audioMime(bytes: Uint8Array): string | null {
+  if (bytes.length < 24) return null;
+  if (startsAt(bytes, "OggS") && bytes[4] === 0) return "audio/ogg";
+  if (startsAt(bytes, "RIFF") && startsAt(bytes, "WAVE", 8)) return "audio/wav";
+  if (startsAt(bytes, "fLaC")) return "audio/flac";
+  if (startsAt(bytes, "ftyp", 4) && (startsAt(bytes, "M4A ", 8) || startsAt(bytes, "M4B ", 8))) return "audio/m4a";
+  if (startsAt(bytes, "ID3") || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0 && (bytes[1] & 6) === 2)) return "audio/mp3";
+  return null;
+}
+
+async function transcribeVoiceFromBytes(supabase: Any, bytes: Uint8Array):
+  Promise<{ text: string; failed: boolean; reason?: string }> {
+  const mime = audioMime(bytes);
+  if (!mime || bytes.length > MAX_AUDIO_BYTES) return {
+    text: "", failed: true,
+    reason: "I couldn’t read that audio format here. Try a Telegram voice note or send it as text.",
+  };
   try {
-    const b64 = toBase64(bytes);
-    const result = await transcribe(b64, mime, supabase, "telegram-stt");
-    if (!result.text) {
-      const reason = result.attempts.some((a) => a.status === 429)
-        ? "I'm rate limited on transcription right now."
-        : result.attempts.some((a) => a.status === 402)
-        ? "Aurora's usage credits ran out, so transcription is off."
-        : `Transcription failed on my side (${result.attempts.map((a) => `${a.provider}:${a.status}`).join(", ")}).`;
-      console.error(`STT failed:`, result.attempts);
-      return { text: "", failed: true, reason };
+    const result = await transcribeTelegramMedia(base64Bytes(bytes), mime, supabase, "telegram-stt");
+    if (result.provider === "none" || !result.text) {
+      return {
+        text: "", failed: true,
+        reason: result.attempts.some(a => a.status === 429)
+          ? "Transcription is busy right now. Try again later or send it as text."
+          : "I couldn’t transcribe that right now. Try again later or send it as text.",
+      };
     }
-    if (!result.text.trim()) console.warn(`STT returned empty: mime=${mime} bytes=${bytes.length}`);
-    return { text: result.text.trim(), failed: false };
-  } catch (e) {
-    console.error("STT crashed:", e);
-    return { text: "", failed: true, reason: "Transcription crashed on my side." };
+    const parsed = JSON.parse(result.text);
+    if (typeof parsed?.transcript === "string") return { text: parsed.transcript.trim(), failed: false };
+  } catch {
+    // Malformed or unavailable is not a transcript. Do not pass it to memory or actions.
   }
+  return { text: "", failed: true, reason: "I couldn’t verify the transcription. Try again or send it as text." };
+}
+
+async function describeImageFromBytes(supabase: Any, bytes: Uint8Array, caption: string):
+  Promise<{ ok: boolean; text: string }> {
+  const mime = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? "image/jpeg"
+    : bytes[0] === 0x89 && startsAt(bytes, "PNG\r\n\x1a\n", 1) ? "image/png"
+    : startsAt(bytes, "RIFF") && startsAt(bytes, "WEBP", 8) ? "image/webp" : null;
+  if (!mime || bytes.length > MAX_PHOTO_BYTES) {
+    return { ok: false, text: "I couldn’t read that image format. Try a JPEG, PNG or WebP." };
+  }
+  const prompt = caption
+    ? "Answer the attached question about this image. Describe only what you can see and say if anything is unclear. Question: " + caption.slice(0, 1000)
+    : "Describe what is visible in this image. Read any clearly visible text and say what you cannot make out.";
+  try {
+    const result = await describeTelegramMedia(base64Bytes(bytes), mime, prompt, supabase, "telegram-vision");
+    if (result.provider !== "none" && result.text?.trim()) return { ok: true, text: result.text.trim() };
+  } catch { /* fall back without inventing an observation */ }
+  return { ok: false, text: "I couldn’t analyze that image right now. Try it again later." };
 }
 
 /**
@@ -353,7 +374,7 @@ async function transcribeAudio(
  * then POSTs the text. Returns null when Piper is unreachable — the caller
  * falls back to text-only.
  */
-async function speak(text: string): Promise<Uint8Array | null> {
+async function speak(text: string): Promise<{ bytes: Uint8Array; mime: string } | null> {
   try {
     const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
     const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
@@ -393,6 +414,7 @@ async function speak(text: string): Promise<Uint8Array | null> {
       headers: {
         "x-tts-secret": ttsSecret,
         "Content-Type": "application/json",
+        "Accept": "audio/ogg, audio/mpeg",
       },
       body: JSON.stringify({ text: text.slice(0, 1800) }),
       signal: AbortSignal.timeout(8000),
@@ -401,9 +423,10 @@ async function speak(text: string): Promise<Uint8Array | null> {
       console.error("TTS failed:", res.status, (await res.text()).slice(0, 300));
       return null;
     }
-    const audio = new Uint8Array(await res.arrayBuffer());
-    if (audio.length === 0) return null;
-    return audio;
+    const mime = res.headers.get("content-type")?.split(";")[0].trim().toLowerCase() || "";
+    if (mime !== "audio/ogg" && mime !== "audio/mpeg") return null;
+    const bytes = await readTelegramMedia(res, 2 * 1024 * 1024);
+    return bytes?.length ? { bytes, mime } : null;
   } catch (e) {
     console.error("TTS crashed:", e);
     return null;
@@ -418,17 +441,6 @@ async function speak(text: string): Promise<Uint8Array | null> {
  * it shadowed the ai.ts import it wraps. `supabase` is passed in for the same
  * reason too -- it is not in module scope.
  */
-async function describeImageFromBytes(supabase: Any, bytes: Uint8Array, mime: string, caption: string): Promise<string> {
-  const b64 = toBase64(bytes);
-  const result = await describeImage(b64, mime, caption, supabase, "telegram-vision");
-  const text = result.text;
-  if (!text || text.startsWith("Something went wrong")) {
-    console.error("Vision failed:", result.attempts);
-    return "I couldn't open that image — try sending it again?";
-  }
-  return text;
-}
-
 /* -------------------------------------------------------------- commands */
 
 async function handleCommand(supabase: Any, link: Any, chatId: number, text: string): Promise<boolean> {
@@ -539,8 +551,8 @@ async function handleCommand(supabase: Any, link: Any, chatId: number, text: str
         .eq("id", link.id);
       await sendMessage(chatId,
         mode === "off" ? "Text replies only from now on."
-        : mode === "always" ? "I'll send a voice note with every reply, however you write to me."
-        : "I'll answer your voice notes with a voice note. Text still gets text.");
+        : mode === "always" ? "I'll add voice to normal chat replies when available. Photos and searches still get text."
+        : "I'll add voice replies to voice notes when available. You'll still get the written reply.");
       return true;
     }
 
@@ -729,46 +741,50 @@ Deno.serve(async (req) => {
     /* ---- voice notes ---- */
     const voice = message.voice ?? message.audio;
     if (voice?.file_id) {
-      const file = await downloadFile(voice.file_id);
+      if (message.chat?.type !== "private" || message.from?.id !== chatId) return Response.json({ ok: true });
+      if (voice.file_size > MAX_AUDIO_BYTES) {
+        await sendMessage(chatId, "That recording is too large here. Send a shorter voice note or type it instead.");
+        return Response.json({ ok: true });
+      }
+      const file = await downloadFile(voice.file_id, MAX_AUDIO_BYTES);
       if (!file) {
-        await sendMessage(chatId, "That voice note didn't come through on my side. Send it again?");
-        return new Response(JSON.stringify({ ok: true }));
+        await sendMessage(chatId, "I couldn’t open that recording. Try a short Telegram voice note or send it as text.");
+        return Response.json({ ok: true });
       }
-      const heard = await transcribeAudio(
-        supabase,
-        file.bytes,
-        file.path.split("/").pop() || "voice.ogg",
-        voice.mime_type,
-      );
-      cameFromVoice = true;
-      if (heard.failed) {
-        // A backend failure is mine, not theirs — never blame the speaker.
-        await sendMessage(chatId, `${heard.reason} That's on my end, not your recording — try again in a moment, or send it as text.`);
-        return new Response(JSON.stringify({ ok: true }));
-      }
-      if (!heard.text) {
-        await sendMessage(chatId, "That one came through silent — I got the audio but no words in it. Want to try again?");
-        return new Response(JSON.stringify({ ok: true }));
+      const heard = await transcribeVoiceFromBytes(supabase, file.bytes);
+      if (heard.failed || !heard.text) {
+        await sendMessage(chatId, heard.reason ?? "I couldn’t make out any words. Try a clearer recording or send it as text.");
+        return Response.json({ ok: true });
       }
       userText = heard.text;
+      cameFromVoice = true;
     }
 
     /* ---- photos and image documents ---- */
     const photo = Array.isArray(message.photo) ? message.photo[message.photo.length - 1] : null;
     const imageDoc = message.document?.mime_type?.startsWith("image/") ? message.document : null;
     if (photo || imageDoc) {
-      const fileId = photo?.file_id ?? imageDoc.file_id;
-      const file = await downloadFile(fileId);
+      if (message.chat?.type !== "private" || message.from?.id !== chatId) return Response.json({ ok: true });
+      const media = photo ?? imageDoc;
+      if (media.file_size > MAX_PHOTO_BYTES) {
+        await sendMessage(chatId, "That image is too large here. Try a smaller JPEG, PNG or WebP.");
+        return Response.json({ ok: true });
+      }
+      const file = await downloadFile(media.file_id, MAX_PHOTO_BYTES);
       if (!file) {
-        await sendMessage(chatId, "That image didn't come through. Try again?");
-        return new Response(JSON.stringify({ ok: true }));
+        await sendMessage(chatId, "I couldn’t open that image. Try sending a smaller JPEG, PNG or WebP.");
+        return Response.json({ ok: true });
       }
       const caption = (message.caption || "").trim();
-      const answer = await describeImageFromBytes(supabase, file.bytes, imageDoc?.mime_type || "image/jpeg", caption);
-      await saveMessage(supabase, link, conversationId, "user", caption ? `[photo] ${caption}` : "[photo]");
-      await saveMessage(supabase, link, conversationId, "assistant", answer);
-      await sendMessage(chatId, answer);
-      return new Response(JSON.stringify({ ok: true }));
+      const answer = await describeImageFromBytes(supabase, file.bytes, caption);
+      if (!answer.ok) {
+        await sendMessage(chatId, answer.text);
+        return Response.json({ ok: true });
+      }
+      await saveMessage(supabase, link, conversationId, "user", caption ? "[photo] " + caption : "[photo]");
+      await saveMessage(supabase, link, conversationId, "assistant", answer.text);
+      await sendMessage(chatId, answer.text);
+      return Response.json({ ok: true });
     }
 
     if (!userText) {
@@ -814,9 +830,15 @@ Deno.serve(async (req) => {
     await sendMessage(chatId, answer);
 
     const voiceMode = link.metadata?.voice_mode ?? (link.metadata?.voice_replies === false ? "off" : "on");
-    if (voiceMode !== "off" && (cameFromVoice || voiceMode === "always")) {
-      const audio = await speak(answer);
-      if (audio) await sendVoiceReply(chatId, audio, "audio/mpeg");
+    if (message.chat?.type === "private" && message.from?.id === chatId &&
+        voiceMode !== "off" && (cameFromVoice || voiceMode === "always")) {
+      try {
+        const audio = await speak(answer);
+        if (audio) await sendVoiceReply(chatId, audio.bytes, audio.mime);
+      } catch {
+        // The written answer was already sent; don't add a second failure reply.
+        console.error("Telegram voice reply unavailable");
+      }
     }
 
     // File what Aurora said too, once the turn is over — cheap, off the path.

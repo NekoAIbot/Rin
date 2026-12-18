@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { ArrowUp, Mic, Camera, Paperclip, ChevronLeft, ShieldCheck, Wifi, WifiOff, Battery } from "lucide-react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { ArrowUp, Mic, ChevronLeft, ShieldCheck, Wifi, WifiOff, Battery } from "lucide-react";
 import { ChatWindow } from "@/components/ChatWindow";
+import { ImagePickerButtons } from "@/components/chat/ImagePickerButtons";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -19,8 +20,11 @@ import { SuggestionCards } from "@/components/home/SuggestionCards";
 import { ActivityTimeline } from "@/components/home/ActivityTimeline";
 import { cn } from "@/lib/utils";
 
+const LiveVoicePilot = lazy(() => import("@/components/voice/LiveVoicePilot"));
+
 interface HomeProps {
   onNavigate: (surface: string) => void;
+  showLiveVoicePilot?: boolean;
 }
 
 const GREETINGS = {
@@ -37,12 +41,14 @@ const SUBLINES = {
   night: "I'll keep things quiet and simple.",
 } as const;
 
-export function Home({ onNavigate }: HomeProps) {
+export function Home({ onNavigate, showLiveVoicePilot = false }: HomeProps) {
   const { profile } = useProfile();
   const device = useDeviceContext();
   const { conversations } = useConversations();
   const [input, setInput] = useState("");
   const [conversing, setConversing] = useState(false);
+  const [chatImage, setChatImage] = useState<File | null>(null);
+  const [startDictation, setStartDictation] = useState(false);
   const [preview, setPreview] = useState<ResolvedIntent | null>(null);
   const [now, setNow] = useState(() => new Date());
   const [pending, setPending] = useState<{
@@ -65,11 +71,18 @@ export function Home({ onNavigate }: HomeProps) {
     }
   }, []);
 
-  const openConversation = (prompt?: string, record = false) => {
+  const attachToChat = (file: File) => {
+    setStartDictation(false);
+    setChatImage(file);
     setConversing(true);
-    setTimeout(() => {
-      if (prompt) window.dispatchEvent(new CustomEvent("aurora:prompt", { detail: { prompt } }));
-      if (record) window.dispatchEvent(new CustomEvent("aurora:record"));
+  };
+
+  const openConversation = (prompt?: string, record = false) => {
+    setChatImage(null);
+    setStartDictation(record);
+    setConversing(true);
+    if (prompt) setTimeout(() => {
+      window.dispatchEvent(new CustomEvent("aurora:prompt", { detail: { prompt } }));
     }, 220);
   };
 
@@ -111,12 +124,17 @@ export function Home({ onNavigate }: HomeProps) {
     return (
       <div className="flex h-full flex-col">
         <div className="flex items-center gap-2 px-3 py-2">
-          <Button variant="ghost" size="sm" className="rounded-full" onClick={() => setConversing(false)}>
+          <Button variant="ghost" size="sm" className="rounded-full" onClick={() => { setChatImage(null); setConversing(false); }}>
             <ChevronLeft className="mr-1 h-4 w-4" /> Home
           </Button>
         </div>
         <div className="min-h-0 flex-1">
-          <ChatWindow />
+          <ChatWindow
+            startDictationOnOpen={startDictation}
+            initialImage={chatImage}
+            initialDraft={chatImage ? input : undefined}
+            onImageSent={() => { setChatImage(null); handleChange(""); }}
+          />
         </div>
       </div>
     );
@@ -141,6 +159,7 @@ export function Home({ onNavigate }: HomeProps) {
       />
 
       <div className="mx-auto w-full max-w-3xl px-5 pb-40 pt-10 md:pt-16 space-y-10">
+        {showLiveVoicePilot && <Suspense fallback={null}><LiveVoicePilot /></Suspense>}
         {/* ── Greeting ─────────────────────────────── */}
         <header className="animate-rise-in space-y-5">
           <div className="flex items-start gap-4">
@@ -225,23 +244,10 @@ export function Home({ onNavigate }: HomeProps) {
               className="w-full resize-none bg-transparent px-5 pt-4 pb-1 text-[16px] leading-relaxed outline-none placeholder:text-muted-foreground/70"
             />
             <div className="flex items-center gap-1 px-3 pb-3">
-              <Button
-                variant="ghost" size="icon" aria-label="Attach a file"
-                className="h-9 w-9 rounded-full text-muted-foreground hover:text-foreground"
-                onClick={() => onNavigate("workspace")}
-              >
-                <Paperclip className="h-[18px] w-[18px]" />
-              </Button>
-              <Button
-                variant="ghost" size="icon" aria-label="Use the camera"
-                className="h-9 w-9 rounded-full text-muted-foreground hover:text-foreground"
-                onClick={() => onNavigate("workspace")}
-              >
-                <Camera className="h-[18px] w-[18px]" />
-              </Button>
+              <ImagePickerButtons onPick={attachToChat} onInvalid={(message) => toast.error(message)} />
               <div className="flex-1" />
               <Button
-                variant="ghost" size="icon" aria-label="Talk to Aurora"
+                variant="ghost" size="icon" aria-label="Dictate in Rin"
                 className="h-10 w-10 rounded-full text-muted-foreground hover:text-foreground"
                 onClick={() => openConversation(undefined, true)}
               >

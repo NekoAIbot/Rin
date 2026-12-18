@@ -1,193 +1,233 @@
-import { useRef, useCallback, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 
-interface UseSpeechRecognitionProps {
+export type DictationPhase = "idle" | "starting" | "recording" | "finishing" | "transcribing";
+
+interface DictationOptions {
+  enabled: boolean;
+  scope: string;
   onResult: (transcript: string) => void;
-  onInterim?: (transcript: string) => void;
-  onError?: (error: any) => void;
-  onEnd?: () => void;
 }
 
-/**
- * Microphone capture + server-side transcription via the `transcribe` edge
- * function (Lovable AI Gateway, openai/gpt-4o-mini-transcribe).
- *
- * Captures a single self-contained recording with MediaRecorder (start → stop),
- * names the upload to match the real container, and posts the file to the
- * server. Skips the browser SpeechRecognition API entirely — quality is far
- * better and works in every modern browser.
- */
-export const useSpeechRecognition = ({
-  onResult,
-  onInterim,
-  onError,
-  onEnd,
-}: UseSpeechRecognitionProps) => {
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
-  const mimeRef = useRef<string>("audio/webm");
-  const startedAtRef = useRef<number>(0);
-  const [isTranscribing, setIsTranscribing] = useState(false);
+type Session = {
+  scope: string;
+  abort: AbortController;
+  phase: Exclude<DictationPhase, "idle">;
+  stream?: MediaStream;
+  recorder?: MediaRecorder;
+  removeTrackListeners?: () => void;
+  timer?: ReturnType<typeof setTimeout>;
+  chunks: Blob[];
+  bytes: number;
+};
 
-  const isSupported =
-    typeof window !== "undefined" &&
-    !!navigator.mediaDevices &&
-    typeof (window as any).MediaRecorder !== "undefined";
+const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_RECORDING_MS = 120_000;
+const MAX_PROVIDER_WAIT_MS = 45_000;
+const CANDIDATES = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4;codecs=mp4a.40.2", "audio/mp4", "audio/ogg;codecs=opus"];
 
-  const pickMimeType = useCallback((): string => {
-    const candidates = [
-      "audio/webm;codecs=opus",
-      "audio/webm",
-      "audio/mp4;codecs=mp4a.40.2",
-      "audio/mp4",
-      "audio/ogg;codecs=opus",
-    ];
-    for (const c of candidates) {
-      try {
-        if ((window as any).MediaRecorder?.isTypeSupported?.(c)) return c;
-      } catch {
-        /* ignore */
-      }
+function stopTracks(stream?: MediaStream) {
+  stream?.getTracks().forEach((track) => {
+    try { track.stop(); } catch { /* release the other tracks too */ }
+  });
+}
+
+function recordingFormat(mime: string): { mime: string; ext: string } | null {
+  switch (mime.split(";")[0].trim().toLowerCase()) {
+    case "audio/webm": return { mime: "audio/webm", ext: "webm" };
+    case "audio/ogg": return { mime: "audio/ogg", ext: "ogg" };
+    case "audio/mp4":
+    case "audio/m4a":
+    case "audio/x-m4a": return { mime: "audio/m4a", ext: "m4a" };
+    case "audio/wav": return { mime: "audio/wav", ext: "wav" };
+    case "audio/mpeg":
+    case "audio/mp3": return { mime: "audio/mpeg", ext: "mp3" };
+    default: return null;
+  }
+}
+
+/** Single-owner push-to-dictate, not a live call. Only Finish can release a clip for upload. */
+export function useSpeechRecognition({ enabled, scope, onResult }: DictationOptions) {
+  const session = useRef<Session | null>(null);
+  const view = useRef({ enabled: false, scope, onResult });
+  const [phase, setPhase] = useState<DictationPhase>("idle");
+
+  const allowed = useCallback(() => view.current.enabled && document.visibilityState === "visible", []);
+  const isCurrent = useCallback((s: Session) =>
+    session.current === s && s.scope === view.current.scope && allowed() && !s.abort.signal.aborted,
+  [allowed]);
+
+  const release = useCallback((s: Session) => {
+    clearTimeout(s.timer);
+    s.removeTrackListeners?.();
+    const recorder = s.recorder;
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try { if (recorder.state !== "inactive") recorder.stop(); } catch { /* still release the tracks */ }
     }
-    return "";
+    stopTracks(s.stream);
+    s.stream = undefined;
+    s.recorder = undefined;
+    s.chunks = [];
   }, []);
 
-  const extFor = (mime: string) => {
-    const base = mime.split(";")[0].toLowerCase();
-    if (base.includes("webm")) return "webm";
-    if (base.includes("mp4") || base.includes("m4a")) return "m4a";
-    if (base.includes("ogg")) return "ogg";
-    if (base.includes("wav")) return "wav";
-    if (base.includes("mpeg") || base.includes("mp3")) return "mp3";
-    return "webm";
-  };
-
-  const cleanup = useCallback(() => {
-    try {
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-    } catch {
-      /* ignore */
+  const dispose = useCallback((update: boolean) => {
+    const s = session.current;
+    session.current = null;
+    if (s) {
+      s.abort.abort();
+      release(s);
     }
-    streamRef.current = null;
-    recorderRef.current = null;
-    chunksRef.current = [];
-  }, []);
+    if (update) setPhase("idle");
+  }, [release]);
 
-  const transcribe = useCallback(
-    async (blob: Blob) => {
-      if (blob.size < 1500) {
-        toast.info("That was too short — try again.");
-        return;
-      }
-      setIsTranscribing(true);
-      onInterim?.("Transcribing…");
-      try {
-        const form = new FormData();
-        const ext = extFor(blob.type || mimeRef.current);
-        form.append("audio", blob, `recording.${ext}`);
+  const cancelRecognition = useCallback(() => dispose(true), [dispose]);
 
-        const { data, error } = await supabase.functions.invoke("transcribe", {
-          body: form,
-        });
-        if (error) throw error;
-        const text = (data as any)?.text?.trim?.() ?? "";
-        if (!text) {
-          toast.info("Didn't catch that. Try again.");
-          onInterim?.("");
-          return;
-        }
-        onResult(text);
-      } catch (err: any) {
-        console.error("Transcription failed", err);
-        toast.error(err?.message || "Couldn't transcribe audio.");
-        onInterim?.("");
-        onError?.(err);
-      } finally {
-        setIsTranscribing(false);
-      }
-    },
-    [onError, onInterim, onResult],
-  );
+  useLayoutEffect(() => {
+    view.current.onResult = onResult;
+  }, [onResult]);
+
+  useLayoutEffect(() => {
+    view.current.enabled = enabled;
+    view.current.scope = scope;
+    setPhase("idle");
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") dispose(true);
+    };
+    const onPageHide = () => dispose(true);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      view.current.enabled = false;
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      dispose(false);
+    };
+  }, [dispose, enabled, scope]);
+
+  const fail = useCallback((s: Session, message: string) => {
+    if (session.current !== s) return;
+    const shouldShow = isCurrent(s);
+    dispose(true);
+    if (shouldShow) toast.error(message);
+  }, [dispose, isCurrent]);
 
   const startRecognition = useCallback(async () => {
-    if (!isSupported) {
-      toast.error("Recording isn't supported in this browser.");
+    if (!allowed() || session.current) return;
+    if (typeof navigator.mediaDevices?.getUserMedia !== "function" || typeof window.MediaRecorder !== "function") {
+      toast.error("Dictation isn’t supported in this browser.");
       return;
     }
-    if (recorderRef.current) return;
 
+    const s: Session = { scope: view.current.scope, abort: new AbortController(), phase: "starting", chunks: [], bytes: 0 };
+    session.current = s;
+    setPhase("starting");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
       });
-      streamRef.current = stream;
+      if (!isCurrent(s)) { stopTracks(stream); return; }
+      s.stream = stream;
+      const tracks = stream.getAudioTracks();
+      if (!tracks.length || tracks.every((t) => t.readyState === "ended")) {
+        fail(s, "The microphone is unavailable.");
+        return;
+      }
+      const onTrackEnd = () => fail(s, "The microphone disconnected. Your draft is unchanged.");
+      tracks.forEach((t) => t.addEventListener("ended", onTrackEnd));
+      s.removeTrackListeners = () => tracks.forEach((t) => t.removeEventListener("ended", onTrackEnd));
 
-      const mime = pickMimeType();
-      mimeRef.current = mime || "audio/webm";
-      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-      chunksRef.current = [];
-
-      recorder.ondataavailable = (e) => {
-        if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
-      };
-
-      recorder.onstop = async () => {
-        const type = recorder.mimeType || mimeRef.current || "audio/webm";
-        const blob = new Blob(chunksRef.current, { type });
-        const duration = Date.now() - startedAtRef.current;
-        cleanup();
-        onEnd?.();
-        if (duration < 350) {
-          toast.info("Hold the mic a bit longer.");
+      const mime = CANDIDATES.find((type) => window.MediaRecorder.isTypeSupported?.(type));
+      const recorder = mime ? new window.MediaRecorder(stream, { mimeType: mime }) : new window.MediaRecorder(stream);
+      s.recorder = recorder;
+      recorder.ondataavailable = (event) => {
+        if (!isCurrent(s) || !event.data.size) return;
+        s.bytes += event.data.size;
+        if (s.bytes > MAX_AUDIO_BYTES) {
+          fail(s, "That recording was too large. Try a shorter clip.");
           return;
         }
-        await transcribe(blob);
+        s.chunks.push(event.data);
+      };
+      recorder.onerror = () => fail(s, "Recording failed. Your draft is unchanged.");
+      recorder.onstop = async () => {
+        if (!isCurrent(s)) return;
+        if (s.phase !== "finishing") {
+          fail(s, "The microphone stopped. Your draft is unchanged.");
+          return;
+        }
+        clearTimeout(s.timer);
+        const format = recordingFormat(recorder.mimeType || s.chunks[0]?.type || "");
+        const chunks = s.chunks;
+        release(s);
+        if (!format || !chunks.length) {
+          fail(s, format ? "No audio was recorded. Try again." : "This recording format isn’t supported.");
+          return;
+        }
+        const blob = new Blob(chunks, { type: format.mime });
+        if (blob.size < 1500) {
+          fail(s, "That recording was too short. Try again.");
+          return;
+        }
+
+        s.phase = "transcribing";
+        setPhase("transcribing");
+        s.timer = setTimeout(() => fail(s, "Transcription timed out. Your draft is unchanged."), MAX_PROVIDER_WAIT_MS);
+        try {
+          const form = new FormData();
+          form.append("audio", blob, `recording.${format.ext}`);
+          if (!isCurrent(s)) return;
+          const { data, error } = await supabase.functions.invoke<{ text?: string }>("transcribe", {
+            body: form, signal: s.abort.signal,
+          });
+          if (!isCurrent(s)) return;
+          const text = typeof data?.text === "string" ? data.text.trim() : "";
+          if (error || !text) {
+            fail(s, "Rin couldn’t transcribe that recording. Your draft is unchanged.");
+            return;
+          }
+          dispose(true);
+          view.current.onResult(text);
+        } catch {
+          fail(s, "Rin couldn’t transcribe that recording. Your draft is unchanged.");
+        }
       };
 
-      recorder.onerror = (e: any) => {
-        console.error("Recorder error", e);
-        toast.error("Recording error. Please try again.");
-        cleanup();
-        onError?.(e);
-        onEnd?.();
-      };
-
-      startedAtRef.current = Date.now();
-      recorder.start(); // single segment — no timeslice
-      recorderRef.current = recorder;
-    } catch (err: any) {
-      console.error("getUserMedia failed", err);
-      if (err?.name === "NotAllowedError") {
-        toast.error("Microphone access denied. Enable it in your browser settings.");
-      } else {
-        toast.error("Couldn't access the microphone.");
-      }
-      cleanup();
-      onError?.(err);
-      onEnd?.();
+      recorder.start(1000);
+      s.phase = "recording";
+      setPhase("recording");
+      s.timer = setTimeout(() => fail(s, "The recording reached two minutes and was discarded."), MAX_RECORDING_MS);
+    } catch (error: unknown) {
+      const denied = (error as { name?: string } | null)?.name === "NotAllowedError";
+      fail(s, denied ? "Microphone permission was denied." : "Rin couldn’t start the microphone.");
     }
-  }, [cleanup, isSupported, onEnd, onError, pickMimeType, transcribe]);
+  }, [allowed, dispose, fail, isCurrent, release]);
 
-  const stopRecognition = useCallback(() => {
-    const recorder = recorderRef.current;
-    if (!recorder) {
-      onEnd?.();
+  const toggleRecognition = useCallback(() => {
+    const s = session.current;
+    if (!s) { void startRecognition(); return; }
+    if (!isCurrent(s) || s.phase !== "recording" || !s.recorder || s.recorder.state !== "recording") {
+      dispose(true);
       return;
     }
-    if (recorder.state !== "inactive") {
-      try { recorder.stop(); } catch { /* ignore */ }
-    } else {
-      cleanup();
-      onEnd?.();
+    s.phase = "finishing";
+    setPhase("finishing");
+    clearTimeout(s.timer);
+    try {
+      s.timer = setTimeout(() => fail(s, "Recording didn’t finish. Your draft is unchanged."), 2500);
+      const recorder = s.recorder;
+      s.removeTrackListeners?.();
+      s.removeTrackListeners = undefined;
+      recorder.stop();
+      stopTracks(s.stream);
+      s.stream = undefined;
+    } catch {
+      fail(s, "Recording didn’t finish. Your draft is unchanged.");
     }
-  }, [cleanup, onEnd]);
+  }, [dispose, fail, isCurrent, startRecognition]);
 
-  return { startRecognition, stopRecognition, isSupported, isTranscribing };
-};
+  return { phase, startRecognition, toggleRecognition, cancelRecognition };
+}

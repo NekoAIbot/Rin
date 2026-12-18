@@ -39,3 +39,6 @@ verify_jwt = false
 [functions.telegram-setup]
 verify_jwt = false
 
+
+[functions.live-voice-token]
+verify_jwt = false

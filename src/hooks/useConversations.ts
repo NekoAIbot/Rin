@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from './useAuth';
 import { toast } from 'sonner';
@@ -24,6 +24,8 @@ export function useConversations() {
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const selectedConversation = useRef<string | null>(null);
+  const messageFetch = useRef(0);
 
   // Fetch all conversations for the user
   const fetchConversations = useCallback(async () => {
@@ -46,6 +48,7 @@ export function useConversations() {
   const fetchMessages = useCallback(async (conversationId: string) => {
     if (!user) return;
     
+    const fetchId = ++messageFetch.current;
     setIsLoading(true);
     try {
       const { data, error } = await supabase
@@ -55,17 +58,19 @@ export function useConversations() {
         .order('created_at', { ascending: true });
 
       if (error) throw error;
-      setMessages(data || []);
+      if (fetchId === messageFetch.current && selectedConversation.current === conversationId) {
+        setMessages(data || []);
+      }
     } catch (error) {
       console.error('Error fetching messages:', error);
     } finally {
-      setIsLoading(false);
+      if (fetchId === messageFetch.current) setIsLoading(false);
     }
   }, [user]);
 
   // Create a new conversation
-  const createConversation = useCallback(async (title?: string) => {
-    if (!user) return null;
+  const createConversation = useCallback(async (title?: string, signal?: AbortSignal) => {
+    if (!user || signal?.aborted) return null;
     
     try {
       const { data, error } = await supabase
@@ -79,9 +84,13 @@ export function useConversations() {
 
       if (error) throw error;
       
+      if (signal?.aborted) return null;
       setConversations(prev => [data, ...prev]);
+      selectedConversation.current = data.id;
+      ++messageFetch.current;
       setCurrentConversation(data);
       setMessages([]);
+      setIsLoading(false);
       return data;
     } catch (error) {
       console.error('Error creating conversation:', error);
@@ -92,7 +101,9 @@ export function useConversations() {
 
   // Select a conversation
   const selectConversation = useCallback(async (conversation: Conversation) => {
+    selectedConversation.current = conversation.id;
     setCurrentConversation(conversation);
+    setMessages([]);
     await fetchMessages(conversation.id);
   }, [fetchMessages]);
 
@@ -148,6 +159,29 @@ export function useConversations() {
     }
   }, [user, currentConversation, messages.length]);
 
+  // Save the caption and answer together. Raw image bytes never enter chat history.
+  const addImageExchange = useCallback(async (
+    conversationId: string, caption: string, answer: string, signal: AbortSignal,
+  ) => {
+    if (!user || signal.aborted || selectedConversation.current !== conversationId) return false;
+    const now = Date.now();
+    const { data, error } = await supabase.from('messages').insert([
+      { user_id: user.id, conversation_id: conversationId, role: 'user',
+        content: caption ? `[Image attached] ${caption}` : '[Image attached]',
+        created_at: new Date(now).toISOString() },
+      { user_id: user.id, conversation_id: conversationId, role: 'assistant',
+        content: answer, created_at: new Date(now + 1).toISOString() },
+    ]).select().abortSignal(signal);
+    if (error || data?.length !== 2) return false;
+    if (!signal.aborted && selectedConversation.current === conversationId) {
+      setMessages(prev => {
+        const known = new Set(prev.map(message => message.id));
+        return [...prev, ...data.filter(message => !known.has(message.id))];
+      });
+    }
+    return true;
+  }, [user]);
+
   // Delete a conversation
   const deleteConversation = useCallback(async (conversationId: string) => {
     if (!user) return;
@@ -162,9 +196,12 @@ export function useConversations() {
       
       setConversations(prev => prev.filter(c => c.id !== conversationId));
       
-      if (currentConversation?.id === conversationId) {
+      if (selectedConversation.current === conversationId) {
+        selectedConversation.current = null;
+        ++messageFetch.current;
         setCurrentConversation(null);
         setMessages([]);
+        setIsLoading(false);
       }
       
       toast.success('Conversation deleted');
@@ -172,7 +209,7 @@ export function useConversations() {
       console.error('Error deleting conversation:', error);
       toast.error('Failed to delete conversation');
     }
-  }, [user, currentConversation]);
+  }, [user]);
 
   // Load conversations on mount
   useEffect(() => {
@@ -190,6 +227,7 @@ export function useConversations() {
     createConversation,
     selectConversation,
     addMessage,
+    addImageExchange,
     deleteConversation,
     setMessages
   };

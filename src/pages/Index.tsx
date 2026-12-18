@@ -5,6 +5,8 @@ import { Onboarding } from "@/components/welcome/Onboarding";
 import { ModeContent } from "@/components/mode-content/ModeContent";
 import { useProfile } from "@/hooks/useProfile";
 
+const voicePilot = import.meta.env.VITE_RIN_LIVE_VOICE_PILOT === "true";
+
 const PRIMARY = ["home", "workspace", "memory", "automations", "settings"];
 
 const Index = () => {
@@ -53,7 +55,7 @@ const Index = () => {
       <div className="flex-1 flex flex-col overflow-hidden">
         <MobileNav onModeChange={handleModeChange} activeMode={activeMode} />
         <main className="flex-1 overflow-auto">
-          <ModeContent activeMode={activeMode} onModeChange={handleModeChange} />
+          <ModeContent activeMode={activeMode} onModeChange={handleModeChange} showLiveVoicePilot={voicePilot && !showOnboarding} />
         </main>
       </div>
     </div>

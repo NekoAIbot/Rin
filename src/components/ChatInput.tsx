@@ -1,7 +1,9 @@
 import { Button } from "@/components/ui/button";
-import { Mic, ArrowUp, Volume2, VolumeX, Square, Loader2 } from "lucide-react";
-import { useRef, useEffect } from "react";
+import { Mic, ArrowUp, Volume2, VolumeX, Square, Loader2, X, ImageIcon } from "lucide-react";
+import { useRef, useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
+import { ImagePickerButtons } from "./chat/ImagePickerButtons";
+import type { DictationPhase } from "@/hooks/useSpeechRecognition";
 
 interface ChatInputProps {
   inputText: string;
@@ -9,10 +11,17 @@ interface ChatInputProps {
   onSend: () => void;
   onToggleRecording: () => void;
   onToggleVoice: () => void;
-  isRecording: boolean;
+  onCancelRecording: () => void;
+  microphoneEnabled: boolean;
+  dictationPhase: DictationPhase;
   isVoiceEnabled: boolean;
   isTalking: boolean;
-  isTranscribing?: boolean;
+  attachment?: File | null;
+  attachmentScope?: string;
+  isImageSending?: boolean;
+  onPickImage?: (file: File) => void;
+  onInvalidImage?: (message: string) => void;
+  onRemoveImage?: () => void;
 }
 
 export function ChatInput({
@@ -21,11 +30,39 @@ export function ChatInput({
   onSend,
   onToggleRecording,
   onToggleVoice,
-  isRecording,
+  onCancelRecording,
+  microphoneEnabled,
+  dictationPhase,
   isVoiceEnabled,
-  isTranscribing,
+  attachment,
+  attachmentScope,
+  isImageSending,
+  onPickImage,
+  onInvalidImage,
+  onRemoveImage,
 }: ChatInputProps) {
+  const isRecording = dictationPhase === "recording";
+  const isIdle = dictationPhase === "idle";
+  const status = {
+    idle: "",
+    starting: "Waiting for the microphone…",
+    recording: "Listening. Finish to add this to your draft.",
+    finishing: "Finishing the recording…",
+    transcribing: "Transcribing. The result will stay in your draft.",
+  }[dictationPhase];
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [preview, setPreview] = useState<{ file: File; url: string } | null>(null);
+
+  useEffect(() => {
+    if (!attachment) {
+      setPreview(null);
+      return;
+    }
+    const url = URL.createObjectURL(attachment);
+    setPreview({ file: attachment, url });
+    return () => URL.revokeObjectURL(url);
+  }, [attachment]);
+  const canSend = (inputText.trim().length > 0 || !!attachment) && isIdle && !isImageSending;
 
   useEffect(() => {
     if (textareaRef.current) {
@@ -39,40 +76,44 @@ export function ChatInput({
   }, []);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      onSend();
+      if (canSend) onSend();
     }
   };
 
-  const canSend = inputText.trim().length > 0 && !isTranscribing;
-
   return (
     <div className="px-3 sm:px-4 pt-2 pb-3 safe-pb bg-gradient-to-t from-background via-background/95 to-transparent">
-      {isRecording && (
-        <div className="max-w-3xl mx-auto mb-2 flex items-center gap-3 px-4 py-2 rounded-2xl bg-destructive/10 border border-destructive/20 text-destructive text-xs animate-in fade-in slide-in-from-bottom-2">
-          <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full rounded-full bg-destructive opacity-75 animate-ping" />
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-destructive" />
-          </span>
-          <span className="font-medium flex-1">Listening — tap stop when done</span>
-          <div className="flex items-end gap-0.5 h-4">
-            {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-              <span
-                key={i}
-                className="w-0.5 bg-destructive rounded-full animate-pulse"
-                style={{
-                  height: `${30 + ((i * 41) % 70)}%`,
-                  animationDelay: `${i * 110}ms`,
-                  animationDuration: "0.7s",
-                }}
-              />
-            ))}
-          </div>
+      {!isIdle && (
+        <div className="max-w-3xl mx-auto mb-2 flex items-center gap-2 rounded-2xl border border-border px-3 py-1 text-xs">
+          <span role="status" className="flex-1">{status}</span>
+          <Button type="button" size="sm" variant="ghost" onClick={onCancelRecording}>
+            Cancel dictation
+          </Button>
         </div>
       )}
 
       <div className="max-w-3xl mx-auto">
+        {onPickImage && onInvalidImage && (
+          <div className="mb-1 flex items-center gap-2">
+            <ImagePickerButtons key={attachmentScope} onPick={onPickImage} onInvalid={onInvalidImage}
+              disabled={!isIdle || isImageSending} />
+            {attachment && (
+              <div className="min-w-0 flex items-center gap-2 rounded-xl border border-border/60 px-2 py-1">
+                {preview?.file === attachment ? (
+                  <img src={preview.url} alt="Selected image preview" className="h-8 w-8 rounded object-cover"
+                    onError={() => setPreview(null)} />
+                ) : <ImageIcon className="h-5 w-5 shrink-0" aria-hidden />}
+                <span className="truncate text-xs">{attachment.name || "Image"}</span>
+                <Button type="button" size="icon" variant="ghost" className="h-7 w-7 shrink-0"
+                  onClick={onRemoveImage} disabled={isImageSending} aria-label="Remove image">
+                  <X className="h-4 w-4" />
+                </Button>
+              </div>
+            )}
+            {isImageSending && <span role="status" className="text-xs text-muted-foreground">Analyzing image…</span>}
+          </div>
+        )}
         <div
           className={cn(
             "relative flex items-end gap-1.5 p-2 rounded-[26px] border bg-card/90 backdrop-blur-xl shadow-paper transition-all",
@@ -97,10 +138,8 @@ export function ChatInput({
             value={inputText}
             onChange={(e) => onInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={
-              isTranscribing ? "Transcribing your voice…" : isRecording ? "Listening…" : "Message Aurora"
-            }
-            disabled={isTranscribing}
+            placeholder="Message Aurora"
+            disabled={isImageSending}
             rows={1}
             className="flex-1 min-h-[36px] max-h-[200px] resize-none bg-transparent border-0 outline-none focus:outline-none px-1.5 py-2 text-[15px] leading-snug placeholder:text-muted-foreground/60 disabled:opacity-60"
           />
@@ -116,10 +155,10 @@ export function ChatInput({
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60",
             )}
             onClick={onToggleRecording}
-            disabled={isTranscribing}
-            aria-label={isRecording ? "Stop recording" : "Voice input"}
+            disabled={!microphoneEnabled || isImageSending || !!attachment}
+            aria-label={isRecording ? "Finish dictation" : isIdle ? "Start dictation" : "Cancel microphone request"}
           >
-            {isTranscribing ? (
+            {!isIdle && !isRecording ? (
               <Loader2 className="h-4 w-4 animate-spin" />
             ) : isRecording ? (
               <Square className="h-3.5 w-3.5 fill-current" />

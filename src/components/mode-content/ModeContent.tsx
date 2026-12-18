@@ -8,6 +8,7 @@ import { ChatWindow } from "@/components/ChatWindow";
 interface ModeContentProps {
   activeMode: string;
   onModeChange: (mode: string) => void;
+  showLiveVoicePilot?: boolean;
 }
 
 /**
@@ -24,7 +25,7 @@ const LEGACY: Record<string, string> = {
   "api-analytics": "settings",
 };
 
-export function ModeContent({ activeMode, onModeChange }: ModeContentProps) {
+export function ModeContent({ activeMode, onModeChange, showLiveVoicePilot }: ModeContentProps) {
   const mode = LEGACY[activeMode] ?? activeMode;
 
   if (mode === "workspace") return <Workspace />;
@@ -39,5 +40,5 @@ export function ModeContent({ activeMode, onModeChange }: ModeContentProps) {
   if (mode === "settings") return <Settings />;
   if (mode === "conversation") return <ChatWindow />;
 
-  return <Home onNavigate={onModeChange} />;
+  return <Home onNavigate={onModeChange} showLiveVoicePilot={showLiveVoicePilot} />;
 }
