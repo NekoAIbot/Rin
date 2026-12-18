@@ -1,7 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { requireUser, isAuthResponse, corsHeaders } from "../_shared/auth.ts";
-import { describeImage, generateImage } from "../_shared/ai.ts";
+import { analyzeRinImage } from "../_shared/rin-image-analysis.ts";
+import { generateRinImage } from "../_shared/rin-image-generation.ts";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const IMAGE_TYPES = "image/(?:jpeg|png|webp|heic|heif)";
@@ -39,12 +39,6 @@ serve(async (req) => {
       return reply({ error: "Use a text prompt no longer than 4,000 characters." }, 400);
     }
 
-    const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
-    const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-    const supabase = SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY
-      ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
-      : null;
-
     if (action === "analyze" || action === "ocr") {
       const image = parseDataUrl(image_data);
       if (!image) {
@@ -56,37 +50,29 @@ serve(async (req) => {
         : "You are an expert image analyst. Provide a detailed, structured analysis of this image including: what you see, key elements, colors, composition, context, and any notable details.";
 
       const { base64, mimeType } = image;
-      const ai = await describeImage(base64, mimeType, prompt?.trim() || systemPrompt, supabase, "multimodal-analyze");
-      if (ai.provider === "none" || !ai.text?.trim()) {
-        console.error("Vision unavailable:", ai.attempts.map(({ provider, status }) => ({ provider, status })));
-        return reply({ error: "Image analysis is temporarily unavailable." }, 502);
-      }
-
-      return new Response(JSON.stringify({ result: ai.text }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      const analysis = await analyzeRinImage(base64, mimeType, prompt?.trim() || systemPrompt, req.signal);
+      if (analysis.ok === true) return reply({ result: analysis.text });
+      const failures = {
+        analysis_unconfigured: [503, "Rin's image analysis provider isn't connected."],
+        analysis_busy: [503, "Rin's image analysis provider is busy. Try again later."],
+        analysis_failed: [502, "Rin couldn't analyze this image."],
+      } as const;
+      const [status, message] = failures[analysis.code];
+      return reply({ code: analysis.code, error: message }, status);
     }
 
     if (action === "generate") {
-      if (!prompt?.trim()) {
-        return new Response(JSON.stringify({ error: "prompt is required" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const image = await generateImage(prompt);
-      if (!image.ok) {
-        console.error("Image generation did not return an image");
-        return new Response(JSON.stringify({ error: "Image generation failed" }), {
-          status: 502,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      return new Response(JSON.stringify({ image_url: image.imageUrl, text: image.text }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      const image = await generateRinImage(prompt?.trim() ?? "", req.signal);
+      if (image.ok === true) return reply({ image_url: image.imageUrl });
+      const errors = {
+        generation_unconfigured: [503, "Rin's image generator isn't connected."],
+        generation_prompt: [400, "Use a plain-text image description."],
+        generation_busy: [503, "Rin's image generator is busy. Try again later."],
+        generation_timeout: [504, "Rin's image generator didn't respond in time."],
+        generation_failed: [502, "Rin couldn't generate an image."],
+      } as const;
+      const [status, message] = errors[image.code];
+      return reply({ code: image.code, error: message }, status);
     }
 
     return new Response(JSON.stringify({ error: "Invalid action. Use: analyze, generate, or ocr" }), {

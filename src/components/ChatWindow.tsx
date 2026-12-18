@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readImageAttachment } from "@/lib/readImageAttachment";
+import { rinMediaError } from "@/lib/rinMediaError";
 import type { Conversation } from "@/hooks/useConversations";
 import { ChatInput } from "./ChatInput";
 import { Messages } from "./chat/Messages";
@@ -224,7 +225,8 @@ export function ChatWindow({
       });
       if (!isCurrent()) return;
       if (error || typeof data?.result !== "string" || !data.result.trim()) {
-        toast.error("Image analysis didn't finish. Your image and draft are still here.");
+        const message = await rinMediaError(error, "analysis", "Image analysis didn't finish.");
+        if (isCurrent()) toast.error(`${message} Your image and draft are still here.`);
         return;
       }
       const conversationId = currentConversation?.id
