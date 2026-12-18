@@ -1,9 +1,13 @@
+import { lazy, Suspense } from "react";
 import { useState, useEffect, useCallback } from "react";
 import { Sidebar } from "@/components/Sidebar";
 import { MobileNav } from "@/components/MobileNav";
 import { Onboarding } from "@/components/welcome/Onboarding";
 import { ModeContent } from "@/components/mode-content/ModeContent";
 import { useProfile } from "@/hooks/useProfile";
+
+const LiveVoicePilot = lazy(() => import("@/components/voice/LiveVoicePilot"));
+const voicePilot = import.meta.env.VITE_RIN_LIVE_VOICE_PILOT === "true";
 
 const PRIMARY = ["home", "workspace", "memory", "automations", "settings"];
 
@@ -53,6 +57,7 @@ const Index = () => {
       <div className="flex-1 flex flex-col overflow-hidden">
         <MobileNav onModeChange={handleModeChange} activeMode={activeMode} />
         <main className="flex-1 overflow-auto">
+          {voicePilot && activeMode === "home" && <Suspense fallback={null}><LiveVoicePilot /></Suspense>}
           <ModeContent activeMode={activeMode} onModeChange={handleModeChange} />
         </main>
       </div>
