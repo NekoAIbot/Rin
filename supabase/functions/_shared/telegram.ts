@@ -68,36 +68,82 @@ export async function sendChatAction(chatId: number | string, action = "typing")
   await call("sendChatAction", { chat_id: chatId, action });
 }
 
-export async function downloadFile(fileId: string): Promise<{ bytes: Uint8Array; path: string } | null> {
-  const info = await call("getFile", { file_id: fileId }) as { ok?: boolean; result?: { file_path?: string } };
-  const path = info?.result?.file_path;
-  if (!path) return null;
-  const res = await fetch(`${API}/file/bot${botToken()}/${path}`);
-  if (!res.ok) {
-    console.error("Telegram file download failed:", res.status);
+export async function readTelegramMedia(res: Response, max: number): Promise<Uint8Array | null> {
+  if (Number(res.headers.get("content-length")) > max || !res.body) {
+    await res.body?.cancel().catch(() => {});
     return null;
   }
-  return { bytes: new Uint8Array(await res.arrayBuffer()), path };
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
+export async function downloadFile(fileId: string, maxBytes = 8 * 1024 * 1024): Promise<{ bytes: Uint8Array; path: string } | null> {
+  try {
+    const info = await call("getFile", { file_id: fileId }) as { ok?: boolean; result?: { file_path?: string; file_size?: number } };
+    const path = info?.result?.file_path;
+    if (!path || (info.result?.file_size ?? 0) > maxBytes) return null;
+    const res = await fetch(API + "/file/bot" + botToken() + "/" + path, {
+      signal: AbortSignal.timeout(8_000), redirect: "error",
+    });
+    if (!res.ok) return null;
+    const bytes = await readTelegramMedia(res, maxBytes);
+    return bytes?.length ? { bytes, path } : null;
+  } catch {
+    console.error("Telegram media download unavailable");
+    return null;
+  }
+}
+
+function voiceFormat(audio: Uint8Array, mime: string): "ogg" | "mp3" | null {
+  const ascii = (i: number, s: string) => i + s.length <= audio.length &&
+    [...s].every((ch, p) => audio[i + p] === ch.charCodeAt(0));
+  if (mime === "audio/ogg" && audio.length > 45 && ascii(0, "OggS") && audio[4] === 0 &&
+      (audio[5] & 2) === 2 && audio[26] > 0 && ascii(27 + audio[26], "OpusHead")) return "ogg";
+  if (mime !== "audio/mpeg" || audio.length < 24) return null;
+  const tagged = ascii(0, "ID3");
+  if (tagged && Array.from(audio.subarray(6, 10)).some(x => x > 127)) return null;
+  const i = tagged ? 10 + (audio[6] << 21) + (audio[7] << 14) + (audio[8] << 7) + audio[9]
+    + ((audio[5] & 0x10) !== 0 ? 10 : 0) : 0;
+  return i + 4 < audio.length && audio[i] === 0xff && (audio[i + 1] & 0xe0) === 0xe0 &&
+    (audio[i + 1] & 0x18) !== 8 && (audio[i + 1] & 6) === 2 &&
+    (audio[i + 2] & 0xf0) !== 0 && (audio[i + 2] & 0xf0) !== 0xf0 ? "mp3" : null;
 }
 
 export async function sendVoiceReply(chatId: number | string, audio: Uint8Array, mime = "audio/ogg") {
-  // A real Telegram voice note needs OGG/Opus. Anything else has to go as an
-  // audio file instead — still audio, just not the round waveform bubble.
-  const isOpus = mime === "audio/ogg";
+  const format = voiceFormat(audio, mime);
+  if (!format) return false;
   const form = new FormData();
   form.append("chat_id", String(chatId));
-  if (isOpus) {
-    form.append("voice", new Blob([audio], { type: mime }), "aurora.ogg");
-  } else {
-    form.append("audio", new Blob([audio], { type: mime }), "aurora.mp3");
-    form.append("title", "Aurora");
-  }
-  const res = await fetch(`${API}/bot${botToken()}/${isOpus ? "sendVoice" : "sendAudio"}`, {
-    method: "POST",
-    body: form,
+  form.append("voice", new Blob([Uint8Array.from(audio)], { type: mime }), "rin." + format);
+  const res = await fetch(API + "/bot" + botToken() + "/sendVoice", {
+    method: "POST", body: form, signal: AbortSignal.timeout(8_000), redirect: "error",
   });
-  if (!res.ok) console.error("Telegram voice send failed:", res.status, (await res.text()).slice(0, 300));
-  return res.ok;
+  const payload = await res.json().catch(() => null);
+  const delivered = res.ok && payload?.ok === true && typeof payload?.result?.voice?.file_id === "string";
+  if (!delivered) console.error("Telegram voice delivery not confirmed:", res.status);
+  return delivered;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
