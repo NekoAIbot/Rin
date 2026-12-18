@@ -40,6 +40,7 @@ async function main() {
     child.once('error',resolve);
   });
   const pending = new Map();
+  childDone.then(()=>{for (const resolve of pending.values()) resolve({failure:'Chrome exited'});});
   let buffer=Buffer.alloc(0), counter=0;
   child.stdio[3].on('error',()=>{});
   child.stdio[4].on('error',()=>{});
@@ -55,19 +56,21 @@ async function main() {
       if (resolve) resolve(msg);
     }
   });
-  async function send(method, params={}, sessionId) {
+  async function send(method, params={}, sessionId, limitMs=4000) {
     const id=++counter;
-    const timeout=setTimeout(()=>pending.get(id)?.({error:true}),4000);
+    const timeout=setTimeout(()=>pending.get(id)?.({failure:'no protocol response'}),limitMs);
     try {
       const msg=await new Promise(resolve=>{
         pending.set(id,resolve);
         child.stdio[3].write(JSON.stringify({id,method,params,sessionId})+'\0');
       });
-      check(!msg.error,'Chrome command failed: '+method);
+      check(!msg.failure,method+': '+msg.failure);
+      check(!msg.error,method+': Chrome rejected the command');
       return msg.result;
     } finally { pending.delete(id);clearTimeout(timeout); }
   }
   try {
+    await send('Browser.getVersion',{},undefined,15000);
     const {targetId}=await send('Target.createTarget',{url:'about:blank'});
     const {sessionId}=await send('Target.attachToTarget',{targetId,flatten:true});
     const call=(method,params={})=>send(method,params,sessionId);
