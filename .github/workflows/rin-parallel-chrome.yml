@@ -1,0 +1,26 @@
+name: Rin parallel Chrome fixture
+on:
+  push:
+    branches: ['rin-ci-parallel-browser-once']
+    paths:
+      - '.github/workflows/rin-parallel-chrome.yml'
+      - 'scripts/rin-parallel-chrome-fixture.mjs'
+permissions:
+  contents: read
+jobs:
+  parallel-chrome-fixture:
+    if: github.repository == 'NekoAIbot/Rin'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run two browser jobs with three local Chrome tabs
+        run: node scripts/rin-parallel-chrome-fixture.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rin-parallel-chrome-evidence
+          path: ${{ runner.temp }}/rin-parallel-proof/*.png
+          if-no-files-found: error
+          retention-days: 1
